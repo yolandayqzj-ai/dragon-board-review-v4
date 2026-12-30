@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 龙头打板复盘终端 V4.0 - 网络连通性诊断
+title 龙头打板复盘终端 V4.1 - 网络连通性诊断
 
 where python >nul 2>nul
 if not errorlevel 1 (
