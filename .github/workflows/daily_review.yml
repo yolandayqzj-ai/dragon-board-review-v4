@@ -1,0 +1,59 @@
+name: Daily Dragon Board Auto-Runner
+
+on:
+  schedule:
+    # 北京时间每周一至周五 18:30 (UTC 10:30) 自动跑盘（此时龙虎榜与盘后数据均已发布）
+    - cron: '30 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      trade_date:
+        description: '指定交易日 YYYYMMDD（留空则自动抓取最新交易日）'
+        required: false
+        default: ''
+      force_run:
+        description: '忽略非交易日检查强制运行 (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  run-daily-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 1. 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 2. 配置 Python 3.11 环境（零第三方依赖，秒级启动）
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 3. 运行 V4.0 龙头打板每日复盘引擎（零东财多源容灾）
+        env:
+          INPUT_DATE: ${{ github.event.inputs.trade_date }}
+          INPUT_FORCE: ${{ github.event.inputs.force_run }}
+        run: |
+          ARGS=""
+          if [ -n "$INPUT_DATE" ]; then
+            ARGS="$ARGS --date $INPUT_DATE"
+          fi
+          if [ "$INPUT_FORCE" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          python scripts/daily_review_runner.py $ARGS
+
+      - name: 4. 自动提交更新后的 daily_data.json 与历史存档
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/daily_data.json data/archive/ data/soe_cache.json
+          if git diff --staged --quiet; then
+            echo "今日无数据变更（可能为节假日休市），跳过提交。"
+          else
+            TODAY=$(TZ=Asia/Shanghai date +"%Y-%m-%d %H:%M")
+            git commit -m "chore(daily): 自动更新龙头打板复盘数据 (${TODAY} CST)"
+            git push
+          fi

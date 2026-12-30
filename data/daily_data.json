@@ -1,0 +1,38 @@
+{
+  "version": "V4.0-AUTO",
+  "initialized": false,
+  "trade_date": "",
+  "generated_at": "",
+  "source": "未初始化（尚未抓取实盘数据）",
+  "channel": "",
+  "partial": false,
+  "zb_ok": true,
+  "dt_ok": true,
+  "message": "当前尚未抓取实盘数据。请按 README 步骤在 GitHub Actions 点击运行「Daily Dragon Board Auto-Runner」，或在本地双击「本地运行更新数据.bat」，也可直接点击右上角「导入 CSV/JSON」加载通达信/同花顺导出的真实收盘表。",
+  "market": {
+    "indices": [],
+    "zt_count": 0,
+    "zb_count": 0,
+    "dt_count": 0,
+    "seal_rate": null,
+    "max_boards": 0,
+    "top_names": [],
+    "prev_lb_total": 0,
+    "prev_lb_promoted": 0,
+    "prev_lb_rate": 0.0,
+    "prev_1b_total": 0,
+    "prev_1b_promoted": 0,
+    "prev_1b_rate": 0.0,
+    "nuclear_list": [],
+    "cycle_label": "待抓取",
+    "cycle_level": "mid"
+  },
+  "stocks": [],
+  "broken_by_sector": {},
+  "prev_limit_up": [],
+  "youzi_summary": {
+    "pos_hits": [],
+    "neg_hits": [],
+    "info_hits": []
+  }
+}
