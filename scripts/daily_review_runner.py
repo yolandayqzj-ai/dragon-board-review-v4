@@ -738,7 +738,7 @@ def load_pools_from_ths(target_date):
             print(f"  [补算] 腾讯日K线补算连板高度：{sum(1 for x in zt_list if x['boards'] >= 2)} 只 ≥2 板")
     filled = fill_missing_sectors(zt_list) + fill_missing_sectors(zb_list)
     if filled:
-        print(f"  [补算] 东财行业接口补全板块：{filled} 只")
+        print(f"  [补算] 行业板块补全（同花顺F10/东财）：{filled} 只")
     if prev_list and prev_date and all(x["prev_lb"] <= 1 for x in prev_list):
         pmap = compute_boards_map(prev_list, prev_date)
         for x in prev_list:
