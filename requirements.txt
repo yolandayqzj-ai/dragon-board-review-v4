@@ -1,1 +1,1 @@
-# 本项目 V4.0 采用纯 Python 标准库（零第三方依赖），无需 pip install 即可在 Python 3.8~3.15 及 GitHub Actions 中直接运行。
+# 本项目 V4.1 采用纯 Python 标准库（零第三方依赖），无需 pip install 即可在 Python 3.8~3.15 及 GitHub Actions 中直接运行。
