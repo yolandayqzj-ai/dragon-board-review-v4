@@ -897,6 +897,11 @@ def fetch_lhb_seats_sina(date_str, target_codes, seat_rules):
         list_url = f"https://vip.stock.finance.sina.com.cn/q/go.php/vInvestConsult/kind/lhb/index.phtml?tradedate={fmt_date}"
         list_html, _ = smart_http_get(list_url, encoding="gbk", timeout=10, allow_http_fallback=True)
         lhb_codes = set(re.findall(r"(?:symbol|stockid)=(?:sh|sz|bj)?(\d{6})", list_html, flags=re.IGNORECASE))
+        # 新浪每日详情列表页的代码出现在 lookup_n.php?q=XXXXXX 与 showDetail('01','XXXXXX',...) 中
+        lhb_codes |= set(re.findall(r"lookup_n\.php\?q=(\d{6})", list_html, flags=re.IGNORECASE))
+        type_pairs = re.findall(r"showDetail\('([^']*)','(\d{6})'", list_html)
+        lhb_codes |= set(code for _, code in type_pairs)
+        type_map = {code: typ for typ, code in type_pairs}
         if not lhb_codes:
             print("  [提示] 新浪龙虎榜暂无该日数据（通常 17:00 后公布）")
             return lhb_map
@@ -913,12 +918,23 @@ def fetch_lhb_seats_sina(date_str, target_codes, seat_rules):
             print("  [提示] 龙虎榜详情连续失败，跳过剩余个股以防卡顿。")
             break
         matched_tags = []
-        url = f"https://vip.stock.finance.sina.com.cn/q/go.php/vLHBData/kind/ggtj/index.phtml?symbol={code}&date={fmt_date}"
+        # 席位明细由列表页 JS 通过 JSONP 接口异步加载，直接取该接口（原 ggtj 页面只有统计无席位）
+        typ = type_map.get(code, "01")
+        url = ("https://vip.stock.finance.sina.com.cn/q/api/jsonp.php/var%20details=/"
+               f"InvestConsultService.getLHBComBSData?symbol={code}&tradedate={fmt_date}&type={typ}")
         try:
-            html_text, _ = smart_http_get(url, encoding="gbk", timeout=8, fast_mode=True, allow_http_fallback=True)
+            raw, _ = smart_http_get(url, encoding="utf-8", timeout=8, fast_mode=True, allow_http_fallback=True)
+            m = re.search(r"var\s+details\s*=\s*\(([\s\S]*?)\)\s*;", raw)
+            if not m:
+                fail_streak += 1
+                continue
+            payload = json.loads(m.group(1))
             fail_streak = 0
-            buy_text, sell_text = _parse_sina_lhb_detail(html_text)
-            for side_char, block_text in [("买", buy_text), ("卖", sell_text)]:
+            blocks = {
+                "买": " ".join(str(x.get("comName") or "") for x in (payload.get("buy") or [])),
+                "卖": " ".join(str(x.get("comName") or "") for x in (payload.get("sell") or [])),
+            }
+            for side_char, block_text in blocks.items():
                 if not block_text:
                     continue
                 for rule in seat_rules:
