@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 龙头打板复盘终端 V4.0 - 一键抓取当日真实数据
+title 龙头打板复盘终端 V4.1 - 一键抓取当日真实数据
 
 where python >nul 2>nul
 if not errorlevel 1 (
