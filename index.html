@@ -305,8 +305,8 @@
   <div class="toolbar" id="toolbar">
     <button class="primary" onclick="openEditModal(null)">+ 新增股票</button>
     <select id="minBoards" onchange="render()">
-      <option value="2" selected>仅看连板 (≥2板)</option>
-      <option value="1">全部涨停 (≥1板)</option>
+      <option value="2">仅看连板 (≥2板)</option>
+      <option value="1" selected>全部涨停 (≥1板)</option>
       <option value="3">高标龙头 (≥3板)</option>
     </select>
     <select id="sortKey" onchange="render()">
@@ -632,6 +632,11 @@ function onDataLoaded() {
   if (APP_DATA && APP_DATA.partial) {
     document.getElementById('minBoards').value = '1';
   }
+  // 备源数据可能缺少连板高度（全部按 1 板处理），此时自动放宽筛选，避免主榜空白
+  if (APP_DATA && APP_DATA.initialized && (APP_DATA.stocks || []).length &&
+      !(APP_DATA.stocks || []).some(s => (s.boards || 1) >= 2)) {
+    document.getElementById('minBoards').value = '1';
+  }
   renderHeaderAndKPI();
   render();
 }
@@ -692,6 +697,12 @@ function renderHeaderAndKPI() {
 
   // 预警横幅
   let banners = '';
+  const _stocks = d.stocks || [];
+  const _yz = d.youzi_summary || {};
+  const _yzEmpty = !((_yz.pos_hits || []).length || (_yz.neg_hits || []).length || (_yz.info_hits || []).length);
+  if (d.initialized && _stocks.length && _stocks.every(s => !s.first_time || s.first_time === '--:--')) {
+    banners += `<div class="banner banner-warn"><b>[数据完整性提示]</b> 本次涨停名单来自同花顺涨停池备源（主源选股宝不可达），该接口未返回连板高度、首次封板时间与涨停原因，因此连板梯队、空间龙与首封时间暂按「1板/未知」展示；封单资金、封成比、换手率、流通市值与涨跌幅均为腾讯财经真实数据。${_yzEmpty ? '新浪龙虎榜当日数据尚未公布（通常 17:00 后），游资席位雷达暂为空。' : ''}</div>`;
+  }
   if (d.partial) {
     banners += `<div class="banner banner-warn"><b>[兜底模式提示]</b> 主备股池接口暂时不可达，当前为「新浪排行 + 腾讯行情」实时兜底数据。涨停名单、封单资金、换手率、流通市值与游资席位正常可用；连板数与首封时间需待主源恢复后核对。</div>`;
   }
