@@ -893,9 +893,8 @@ def load_pools_from_ths(target_date):
         if amt_yuan <= 0 and fcap_yuan > 0 and turnover > 0:
             amt_yuan = fcap_yuan * turnover / 100.0
         amt_yi = round(amt_yuan / 1e8, 2) if amt_yuan > 0 else 0.0
+        # 封成比 = 封单资金 / 成交额，一字板封单可远大于成交额（实测可达 500%+），故不做上限截断
         seal_ratio = round(seal_yi / amt_yi * 100, 1) if (seal_yi > 0 and amt_yi > 0) else 0.0
-        if seal_ratio > 100.0:
-            seal_ratio = 100.0
         zt_list.append({
             "code": code,
             "name": str(r.get("name", "")).strip(),
