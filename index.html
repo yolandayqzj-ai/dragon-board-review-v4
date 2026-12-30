@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>龙头打板盘后复盘终端 · V4.0</title>
+<title>龙头打板盘后复盘终端 · V4.1</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -132,6 +132,17 @@
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
   }
   .toolbar input[type="text"] { min-width: 170px; flex: 1 1 180px; max-width: 280px; }
+
+  
+  .quick-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; align-items: center; }
+  .qf-btn {
+    background: var(--bg-card); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .qf-btn.active { background: var(--blue-soft); color: var(--blue); border-color: var(--blue); }
+  .qf-stat { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+  .b-type { background: var(--bg-card-2); color: var(--muted); border: 1px solid var(--border); font-weight: 600; }
+  .b-lhb { background: rgba(245, 185, 66, 0.10); color: var(--gold); border: 1px dashed var(--gold); }
 
   /* 徽章与颜色 */
   .up { color: var(--red); font-weight: 700; }
@@ -272,7 +283,7 @@
       <div class="brand-wrap">
         <div class="brand">
           <span>龙头打板盘后复盘终端</span>
-          <span class="brand-tag">V4.0 AUTO</span>
+          <span class="brand-tag">V4.1 AUTO</span>
           <span id="cycleBadge" class="badge b-muted">加载中</span>
         </div>
         <div class="meta-line" id="metaLine">正在读取 ./data/daily_data.json ...</div>
@@ -304,9 +315,9 @@
 
   <div class="toolbar" id="toolbar">
     <button class="primary" onclick="openEditModal(null)">+ 新增股票</button>
-    <select id="minBoards" onchange="render()">
-      <option value="2">仅看连板 (≥2板)</option>
+    <select id="minBoards" onchange="onMinBoardsSelect()">
       <option value="1" selected>全部涨停 (≥1板)</option>
+      <option value="2">仅看连板 (≥2板)</option>
       <option value="3">高标龙头 (≥3板)</option>
     </select>
     <select id="sortKey" onchange="render()">
@@ -325,6 +336,7 @@
     <input type="text" id="searchInput" placeholder="搜索代码 / 股票名 / 板块 / 游资 / 央国企..." oninput="render()" />
   </div>
 
+  <div class="quick-filters" id="quickFilters"></div>
   <main id="mainContent"></main>
 </div>
 
@@ -459,6 +471,7 @@ const DEFAULT_YOUZI = [
 
 let APP_DATA = null;
 let CURRENT_TAB = 'all';
+let QUICK_FILTER = 'all'; // all | lb2 | lb3 | soe | lhb
 let EDITING_CODE = null;
 let WEIGHTS = loadLS('db_v4_weights', DEFAULT_WEIGHTS);
 let YOUZI_CFG = loadLS('db_v4_youzi', DEFAULT_YOUZI);
@@ -639,11 +652,6 @@ function onDataLoaded() {
   if (APP_DATA && APP_DATA.partial) {
     document.getElementById('minBoards').value = '1';
   }
-  // 备源数据可能缺少连板高度（全部按 1 板处理），此时自动放宽筛选，避免主榜空白
-  if (APP_DATA && APP_DATA.initialized && (APP_DATA.stocks || []).length &&
-      !(APP_DATA.stocks || []).some(s => (s.boards || 1) >= 2)) {
-    document.getElementById('minBoards').value = '1';
-  }
   renderHeaderAndKPI();
   render();
   applyHashTab();
@@ -656,16 +664,20 @@ function renderHeaderAndKPI() {
   cycleBadge.innerText = m.cycle_label || '待抓取';
   cycleBadge.className = 'badge ' + (m.cycle_level === 'high' ? 'b-lb' : (m.cycle_level === 'low' ? 'b-neg' : 'b-soe'));
 
+  const soeText = (d.soe_hit_count != null) ? ` | 央国企：${d.soe_hit_count}只` : '';
   document.getElementById('metaLine').innerText = d.initialized
-    ? `交易日：${d.trade_date || '--'} | 数据源：${d.source || '--'} | 更新：${d.generated_at || '--'}`
+    ? `交易日：${d.trade_date || '--'} | 数据源：${d.source || '--'}${soeText} | 更新：${d.generated_at || '--'}`
     : (d.source || '尚未初始化');
 
   // 指数条
   const indices = m.indices || [];
   document.getElementById('indexStrip').innerHTML = indices.map(ix => {
-    const cls = ix.pct_chg >= 0 ? 'up' : 'down';
-    const sign = ix.pct_chg >= 0 ? '+' : '';
-    return `<div class="idx-pill num"><span class="idx-name">${esc(ix.name)}</span><b>${ix.price}</b><span class="${cls}">${sign}${ix.pct_chg}%</span></div>`;
+    const hasVal = (ix.price !== null && ix.price !== undefined && ix.pct_chg !== null && ix.pct_chg !== undefined);
+    const cls = hasVal ? (ix.pct_chg >= 0 ? 'up' : 'down') : '';
+    const sign = hasVal && ix.pct_chg >= 0 ? '+' : '';
+    const px = hasVal ? ix.price : '--';
+    const pct = hasVal ? `${sign}${ix.pct_chg}%` : '该日无数据';
+    return `<div class="idx-pill num"><span class="idx-name">${esc(ix.name)}</span><b>${px}</b><span class="${cls}">${pct}</span></div>`;
   }).join('');
 
   // 5 张 KPI
@@ -705,16 +717,6 @@ function renderHeaderAndKPI() {
 
   // 预警横幅
   let banners = '';
-  const _stocks = d.stocks || [];
-  const _yz = d.youzi_summary || {};
-  const _yzEmpty = !((_yz.pos_hits || []).length || (_yz.neg_hits || []).length || (_yz.info_hits || []).length);
-  const _noFirstTime = d.initialized && _stocks.length && _stocks.every(s => !s.first_time || s.first_time === '--:--');
-  const _allBoards1 = d.initialized && _stocks.length && _stocks.every(s => (s.boards || 1) < 2);
-  if (d.historical) {
-    banners += `<div class="banner banner-warn"><b>[历史补跑模式]</b> 本页为 ${esc(d.trade_date || '')} 收盘数据的补跑结果：涨停/炸板/跌停名单来自同花顺历史池，<b>连板高度由腾讯日K线逐日还原</b>，涨跌幅、换手率、流通市值与指数均为当日收盘还原值；<b>封单资金、封成比与首次封板时间属于盘中瞬时数据，历史日无法还原</b>（分别显示为 0 与 --:--），故打分不含封单项。${_yzEmpty ? '该日新浪龙虎榜数据未取到，游资席位雷达为空。' : ''}</div>`;
-  } else if (_noFirstTime || _allBoards1) {
-    banners += `<div class="banner banner-warn"><b>[数据完整性提示]</b> 本次涨停名单来自同花顺涨停池备源（主源选股宝不可达），该接口未返回首次封板时间${_allBoards1 ? '与连板高度' : ''}${_noFirstTime ? '，首封时间显示为 --:--' : ''}；封单资金、封成比、换手率、流通市值与涨跌幅均为腾讯财经真实数据。${_yzEmpty ? '新浪龙虎榜当日数据尚未公布（通常 17:00 后），游资席位雷达暂为空。' : ''}</div>`;
-  }
   if (d.partial) {
     banners += `<div class="banner banner-warn"><b>[兜底模式提示]</b> 主备股池接口暂时不可达，当前为「新浪排行 + 腾讯行情」实时兜底数据。涨停名单、封单资金、换手率、流通市值与游资席位正常可用；连板数与首封时间需待主源恢复后核对。</div>`;
   }
@@ -730,7 +732,9 @@ function switchTab(t) {
     document.getElementById('tab-' + k).classList.toggle('active', k === t);
   });
   const tb = document.getElementById('toolbar');
+  const qf = document.getElementById('quickFilters');
   tb.style.display = (t === 'config' || t === 'radar') ? 'none' : 'flex';
+  qf.style.display = (t === 'all' || t === 'sector') ? 'flex' : 'none';
   document.getElementById('minBoards').style.display = (t === 'prev') ? 'none' : 'inline-block';
   document.getElementById('sortKey').style.display = (t === 'all') ? 'inline-block' : 'none';
   document.getElementById('sectorSortKey').style.display = (t === 'sector') ? 'inline-block' : 'none';
@@ -751,19 +755,34 @@ function toggleStar(code) {
   render();
 }
 
-function sealText(s) {
-  if (APP_DATA && APP_DATA.historical) return '--';
-  return (parseFloat(s.seal_yi) || 0).toFixed(2) + '亿';
-}
-
 function renderTags(s) {
   let html = '';
   if (s.soe) html += `<span class="badge b-soe">${esc(s.soe)}</span>`;
+  if (s.limit_up_type) html += `<span class="badge b-type">${esc(s.limit_up_type)}</span>`;
   (s.youzi || []).forEach(y => {
     const cls = (y.role === 'neg' || y.role === 'warn') ? 'b-neg' : (y.role === 'pos' ? 'b-pos' : 'b-info');
     html += `<span class="badge ${cls}" title="${esc(y.style || '')}">${esc(y.label || y.name)}</span>`;
   });
+  if (s.on_lhb && (!s.youzi || !s.youzi.length)) {
+    html += `<span class="badge b-lhb" title="当日登上龙虎榜（未命中重点游资名单）">龙虎榜</span>`;
+  }
   return html;
+}
+
+function setQuickFilter(mode) {
+  QUICK_FILTER = mode;
+  if (mode === 'lb2') document.getElementById('minBoards').value = '2';
+  else if (mode === 'lb3') document.getElementById('minBoards').value = '3';
+  else document.getElementById('minBoards').value = '1';
+  render();
+}
+
+function onMinBoardsSelect() {
+  const v = document.getElementById('minBoards').value;
+  if (v === '2') QUICK_FILTER = 'lb2';
+  else if (v === '3') QUICK_FILTER = 'lb3';
+  else QUICK_FILTER = 'all';
+  render();
 }
 
 function matchSearch(item, kw) {
@@ -788,6 +807,7 @@ function render() {
   const main = document.getElementById('mainContent');
 
   if (CURRENT_TAB === 'config') {
+    document.getElementById('quickFilters').style.display = 'none';
     renderConfigTab(main);
     return;
   }
@@ -808,17 +828,41 @@ function render() {
   const kw = (document.getElementById('searchInput').value || '').trim().toLowerCase();
 
   if (CURRENT_TAB === 'radar') {
+    document.getElementById('quickFilters').style.display = 'none';
     renderRadarTab(main, stocks);
     return;
   }
 
   if (CURRENT_TAB === 'prev') {
+    document.getElementById('quickFilters').style.display = 'none';
     renderPrevTab(main, prevList.filter(x => matchSearch(x, kw)));
     return;
   }
 
   const minB = parseInt(document.getElementById('minBoards').value) || 1;
-  const filtered = stocks.filter(x => (parseInt(x.boards) || 1) >= minB && matchSearch(x, kw));
+  const cntAll = stocks.length;
+  const cntLb2 = stocks.filter(x => (parseInt(x.boards) || 1) >= 2).length;
+  const cntLb3 = stocks.filter(x => (parseInt(x.boards) || 1) >= 3).length;
+  const cntSoe = stocks.filter(x => Boolean(x.soe)).length;
+  const cntLhb = stocks.filter(x => Boolean(x.on_lhb) || (x.youzi && x.youzi.length > 0)).length;
+
+  const filtered = stocks.filter(x => {
+    if ((parseInt(x.boards) || 1) < minB) return false;
+    if (QUICK_FILTER === 'soe' && !x.soe) return false;
+    if (QUICK_FILTER === 'lhb' && !(x.on_lhb || (x.youzi && x.youzi.length > 0))) return false;
+    return matchSearch(x, kw);
+  });
+
+  const qfEl = document.getElementById('quickFilters');
+  qfEl.style.display = (CURRENT_TAB === 'all' || CURRENT_TAB === 'sector') ? 'flex' : 'none';
+  qfEl.innerHTML = `
+    <button class="qf-btn ${QUICK_FILTER==='all'?'active':''}" onclick="setQuickFilter('all')">全部涨停 (${cntAll})</button>
+    <button class="qf-btn ${QUICK_FILTER==='lb2'?'active':''}" onclick="setQuickFilter('lb2')">连板 ≥2板 (${cntLb2})</button>
+    <button class="qf-btn ${QUICK_FILTER==='lb3'?'active':''}" onclick="setQuickFilter('lb3')">高标 ≥3板 (${cntLb3})</button>
+    <button class="qf-btn ${QUICK_FILTER==='soe'?'active':''}" onclick="setQuickFilter('soe')">央国企 (${cntSoe})</button>
+    <button class="qf-btn ${QUICK_FILTER==='lhb'?'active':''}" onclick="setQuickFilter('lhb')">龙虎榜/游资 (${cntLhb})</button>
+    <span class="qf-stat num">当前显示 <b>${filtered.length}</b> / 共 ${cntAll} 只涨停</span>
+  `;
 
   if (CURRENT_TAB === 'all') {
     renderAllTab(main, filtered);
@@ -865,8 +909,8 @@ function renderAllTab(el, list) {
   list.forEach(s => {
     const st = STARRED.has(s.code) ? 'on' : '';
     const lbTxt = s.board_text || (s.boards + '板');
-    const sealTxt = sealText(s);
-    const ratioTxt = (APP_DATA && APP_DATA.historical) ? '--' : (s.seal_ratio ? s.seal_ratio + '%' : '--');
+    const sealTxt = (parseFloat(s.seal_yi) || 0).toFixed(2) + '亿';
+    const ratioTxt = s.seal_ratio ? s.seal_ratio + '%' : '--';
     const turnTxt = s.turnover ? s.turnover + '%' : '--';
     const capTxt = s.float_cap_yi ? s.float_cap_yi + '亿' : '--';
 
@@ -967,7 +1011,7 @@ function renderSectorTab(el, filtered, allStocks) {
               <span class="stock-name">${esc(s.name)}</span>
               <span class="badge b-lb">${esc(s.board_text || s.boards + '板')}</span>
             </div>
-            <div class="meta-line num" style="margin-top:2px;">首封:${esc(s.first_time)} · 封单:${sealText(s)} · 破:${s.breaks||0}次</div>
+            <div class="meta-line num" style="margin-top:2px;">首封:${esc(s.first_time)} · 封单:${(parseFloat(s.seal_yi)||0).toFixed(2)}亿 · 破:${s.breaks||0}次</div>
             <div style="margin-top:2px;">${renderTags(s)}</div>
           </div>
           <button class="score-btn num" onclick="openDetailModal('${esc(s.code)}')">${s._score}</button>
@@ -1040,12 +1084,22 @@ function renderRadarTab(el, stocks) {
             <span class="badge ${(y.role==='neg'||y.role==='warn')?'b-neg':(y.role==='pos'?'b-pos':'b-info')}">${esc(y.label || y.name)}</span>
             ${s.soe ? `<span class="badge b-soe">${esc(s.soe)}</span>` : ''}
           </div>
-          <div class="meta-line" style="margin-top:2px;">${esc(s.sector)} · 首封 ${esc(s.first_time)} · 封单 ${sealText(s)} ${y.style ? '· ' + esc(y.style) : ''}</div>
+          <div class="meta-line" style="margin-top:2px;">${esc(s.sector)} · 首封 ${esc(s.first_time)} · 封单 ${(parseFloat(s.seal_yi)||0).toFixed(2)}亿 ${y.style ? '· ' + esc(y.style) : ''}</div>
         </div>
         <button class="score-btn num" onclick="openDetailModal('${esc(s.code)}')">${s._score}</button>
       </div>
     `).join('');
   };
+
+  const onLhbList = stocks.filter(s => s.on_lhb);
+  const lhbStatusText = (APP_DATA && APP_DATA.lhb_status) ? APP_DATA.lhb_status : '未记录';
+  const onLhbPanel = onLhbList.length ? `
+    <div class="panel" style="margin-top:12px;">
+      <h3>◆ 当日登上龙虎榜的涨停股总览 (${onLhbList.length}只 · ${esc(lhbStatusText)})</h3>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        ${onLhbList.map(s => `<span class="badge b-lhb" style="cursor:pointer;" onclick="openDetailModal('${esc(s.code)}')">${esc(s.name)} ${esc(s.board_text || s.boards+'板')}</span>`).join('')}
+      </div>
+    </div>` : `<div class="meta-line" style="margin-top:10px;">龙虎榜抓取状态：${esc(lhbStatusText)}</div>`;
 
   el.innerHTML = `<div class="radar-grid">
     <div class="panel">
@@ -1056,7 +1110,7 @@ function renderRadarTab(el, stocks) {
       <h3 style="color:var(--green);">▲ 做空/砸盘扣分预警（安贞门 / 三哥 / 量化拉萨）</h3>
       ${renderList(negRows, '今日涨停池未检测到扣分预警席位上榜。')}
     </div>
-  </div>`;
+  </div>${onLhbPanel}`;
 }
 
 function renderConfigTab(el) {
@@ -1248,7 +1302,7 @@ function openPlanDrawer() {
           <div><span class="stock-name">${esc(s.name)}</span> <span class="meta-line num">${esc(s.code)}</span> <span class="badge b-lb">${esc(s.board_text || s.boards + '板')}</span></div>
           <b class="num" style="color:var(--gold);">${s._score}分</b>
         </div>
-        <div class="meta-line" style="margin-top:3px;">${esc(s.sector)} | 首封:${esc(s.first_time)} | 封单:${sealText(s)}</div>
+        <div class="meta-line" style="margin-top:3px;">${esc(s.sector)} | 首封:${esc(s.first_time)} | 封单:${(parseFloat(s.seal_yi)||0).toFixed(2)}亿</div>
         <textarea placeholder="写下明日竞价/买点/仓位/止损计划..." oninput="updatePlanNote('${esc(s.code)}', this.value)">${esc(PLAN_NOTES[s.code] || '')}</textarea>
       </div>
     `).join('');
@@ -1281,7 +1335,7 @@ function copyPlanText() {
   const lines = list.map((s, i) => {
     const note = PLAN_NOTES[s.code] ? `\n   计划：${PLAN_NOTES[s.code]}` : '';
     const tags = [s.soe, ...(s.youzi || []).map(y => y.label || y.name)].filter(Boolean).join('/');
-    return `${i + 1}. ${s.name}(${s.code}) ${s.board_text || s.boards + '板'} | ${s.sector} | ${s._score}分 | 首封:${s.first_time} | 封单:${sealText(s)}${tags ? ' | ' + tags : ''}${note}`;
+    return `${i + 1}. ${s.name}(${s.code}) ${s.board_text || s.boards + '板'} | ${s.sector} | ${s._score}分 | 首封:${s.first_time} | 封单:${(parseFloat(s.seal_yi)||0).toFixed(2)}亿${tags ? ' | ' + tags : ''}${note}`;
   });
   const txt = head + '\n' + lines.join('\n');
   copyTextSafe(txt).then(ok => alert(ok ? '明日计划已复制到剪贴板！' : '复制失败，请手动复制：\n\n' + txt));
