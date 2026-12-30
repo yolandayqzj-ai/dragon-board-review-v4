@@ -2,10 +2,10 @@
   "version": "V4.1-AUTO",
   "initialized": true,
   "trade_date": "2026-12-29",
-  "generated_at": "2026-12-30 13:18:32 CST",
+  "generated_at": "2026-12-30 13:21:25 CST",
   "source": "同花顺涨停池 + 腾讯财经 + 同花顺龙虎榜(上榜24/命中10)",
   "lhb_status": "同花顺龙虎榜(上榜24/命中10)",
-  "soe_hit_count": 14,
+  "soe_hit_count": 13,
   "channel": "urllib-direct",
   "partial": false,
   "zb_ok": true,
@@ -220,53 +220,6 @@
       ]
     },
     {
-      "code": "002520",
-      "name": "日发精机",
-      "boards": 2,
-      "board_text": "2天2板",
-      "limit_up_type": "换手板",
-      "first_time": "09:50",
-      "last_time": "09:50",
-      "breaks": 0,
-      "seal_yi": 0.64,
-      "seal_ratio": 5.2,
-      "turnover": 20.16,
-      "float_cap_yi": 61.5,
-      "pct_chg": 9.96,
-      "sector": "人形机器人",
-      "reason": "人形机器人+工业母机+数控螺纹磨床+轴承装备",
-      "note": "",
-      "soe": "地方国企",
-      "on_lhb": true,
-      "youzi": [
-        {
-          "name": "国新北京分",
-          "side": "买",
-          "label": "国新北京分(买 7715万)",
-          "role": "info",
-          "score": 0.0,
-          "amount_wan": 7714.8,
-          "style": "波段大单猛攻席位，关注隔日溢价与高抛节奏"
-        },
-        {
-          "name": "章盟主",
-          "side": "买",
-          "label": "章盟主(买 3367万)",
-          "role": "info",
-          "score": 0.0,
-          "amount_wan": 3366.8,
-          "style": "顶级一线大游资：大容量主线核心与高低切风向标"
-        }
-      ],
-      "score": 55.0,
-      "score_details": [
-        "连板(2天2板): +30",
-        "首封(09:50): +15",
-        "封单(0.64亿): +5",
-        "地方国企: +5"
-      ]
-    },
-    {
       "code": "002491",
       "name": "通鼎互联",
       "boards": 2,
@@ -301,6 +254,52 @@
         "连板(2天2板): +30",
         "首封(09:55): +15",
         "封单(1.22亿): +5"
+      ]
+    },
+    {
+      "code": "002520",
+      "name": "日发精机",
+      "boards": 2,
+      "board_text": "2天2板",
+      "limit_up_type": "换手板",
+      "first_time": "09:50",
+      "last_time": "09:50",
+      "breaks": 0,
+      "seal_yi": 0.64,
+      "seal_ratio": 5.2,
+      "turnover": 20.16,
+      "float_cap_yi": 61.5,
+      "pct_chg": 9.96,
+      "sector": "人形机器人",
+      "reason": "人形机器人+工业母机+数控螺纹磨床+轴承装备",
+      "note": "",
+      "soe": "",
+      "on_lhb": true,
+      "youzi": [
+        {
+          "name": "国新北京分",
+          "side": "买",
+          "label": "国新北京分(买 7715万)",
+          "role": "info",
+          "score": 0.0,
+          "amount_wan": 7714.8,
+          "style": "波段大单猛攻席位，关注隔日溢价与高抛节奏"
+        },
+        {
+          "name": "章盟主",
+          "side": "买",
+          "label": "章盟主(买 3367万)",
+          "role": "info",
+          "score": 0.0,
+          "amount_wan": 3366.8,
+          "style": "顶级一线大游资：大容量主线核心与高低切风向标"
+        }
+      ],
+      "score": 50.0,
+      "score_details": [
+        "连板(2天2板): +30",
+        "首封(09:50): +15",
+        "封单(0.64亿): +5"
       ]
     },
     {
@@ -2316,40 +2315,6 @@
         "style": "顶级一线大游资：大容量主线核心与高低切风向标"
       },
       {
-        "code": "002520",
-        "name": "日发精机",
-        "boards": 2,
-        "board_text": "2天2板",
-        "sector": "人形机器人",
-        "score": 55.0,
-        "first_time": "09:50",
-        "seal_yi": 0.64,
-        "soe": "地方国企",
-        "youzi_name": "国新北京分",
-        "side": "买",
-        "label": "国新北京分(买 7715万)",
-        "role": "info",
-        "yz_score": 0.0,
-        "style": "波段大单猛攻席位，关注隔日溢价与高抛节奏"
-      },
-      {
-        "code": "002520",
-        "name": "日发精机",
-        "boards": 2,
-        "board_text": "2天2板",
-        "sector": "人形机器人",
-        "score": 55.0,
-        "first_time": "09:50",
-        "seal_yi": 0.64,
-        "soe": "地方国企",
-        "youzi_name": "章盟主",
-        "side": "买",
-        "label": "章盟主(买 3367万)",
-        "role": "info",
-        "yz_score": 0.0,
-        "style": "顶级一线大游资：大容量主线核心与高低切风向标"
-      },
-      {
         "code": "002491",
         "name": "通鼎互联",
         "boards": 2,
@@ -2365,6 +2330,40 @@
         "role": "info",
         "yz_score": 0.0,
         "style": "波段大单猛攻席位，关注隔日溢价与高抛节奏"
+      },
+      {
+        "code": "002520",
+        "name": "日发精机",
+        "boards": 2,
+        "board_text": "2天2板",
+        "sector": "人形机器人",
+        "score": 50.0,
+        "first_time": "09:50",
+        "seal_yi": 0.64,
+        "soe": "",
+        "youzi_name": "国新北京分",
+        "side": "买",
+        "label": "国新北京分(买 7715万)",
+        "role": "info",
+        "yz_score": 0.0,
+        "style": "波段大单猛攻席位，关注隔日溢价与高抛节奏"
+      },
+      {
+        "code": "002520",
+        "name": "日发精机",
+        "boards": 2,
+        "board_text": "2天2板",
+        "sector": "人形机器人",
+        "score": 50.0,
+        "first_time": "09:50",
+        "seal_yi": 0.64,
+        "soe": "",
+        "youzi_name": "章盟主",
+        "side": "买",
+        "label": "章盟主(买 3367万)",
+        "role": "info",
+        "yz_score": 0.0,
+        "style": "顶级一线大游资：大容量主线核心与高低切风向标"
       },
       {
         "code": "000795",
