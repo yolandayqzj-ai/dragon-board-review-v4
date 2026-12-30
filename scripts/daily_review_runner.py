@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-龙头打板盘后复盘终端 · V4.0 全自动云端/本地双用引擎（零依赖 · 零东方财富）
-支持：
-  1. GitHub Actions 每天北京时间 18:30 自动跑盘并更新 data/daily_data.json 与 data/archive/
-  2. Windows 本地双击「本地运行更新数据.bat」直接抓取（零 pip 依赖，兼容 Python 3.8~3.15+）
-     并自动导出自带当日数据的单文件 HTML 到 output/ 供发微信手机查看。
+龙头打板盘后复盘终端 · V4.1 全自动云端/本地双用引擎（零依赖 · 零东方财富）
 
-数据源（全程绕开东方财富）：
-  - 市场指数 / 封单资金 / 封成比 / 换手率 / 流通市值 / 今日涨跌幅：腾讯财经 (qt.gtimg.cn)
-  - 涨停池 / 炸板池 / 跌停池 / 昨日涨停池：
-      主源：选股宝公开池 -> 备源1：同花顺公开涨停池 -> 备源2：新浪行情排行+腾讯实时兜底
-  - 龙虎榜游资席位：新浪财经龙虎榜（多表隔离解析买卖前五）
-  - 央国企 5 档属性：data/soe_registry.csv 校准底表 + 新浪公司简介表格（带熔断与本地缓存）
+V4.1 核心修复与升级：
+1. 同花顺三池补全 field / order_field / order_type 参数，并修复翻页提前截断 Bug：
+   - 完整提取 high_days（连板/几天几板）、首次/最后封板时间、open_num（破板数）、
+     order_amount（封单资金）、amount（成交额）、turnover_rate（换手率）、
+     currency_value（流通市值）、reason_type（所属板块/概念）、reason_info（涨停原因）、
+     limit_up_type（一字板/T字板/换手板）。
+   - 分页改用 total / count + code 去重控制，不再因为单页条数小于请求 limit 而漏抓后续股票。
+   - 若某次同花顺接口拒绝 field 参数，自动回退为无 field 请求，保证容错。
+2. 彻底修复龙虎榜游资抓取（原 V4.0 新浪 ggtj 实为统计页而非当日明细）：
+   - 主源：同花顺每日全量龙虎榜明细页 (data.10jqka.com.cn/ifmarket/lhbggxq/report/{YYYY-MM-DD}/)
+   - 备源1：同花顺龙虎榜主页内嵌明细 (data.10jqka.com.cn/market/longhu/)
+   - 备源2：新浪每日龙虎榜列表页识别上榜标记，不漏上榜提醒
+   - 精准隔离买入前五与卖出前五表格，并提取席位成交金额（万元）。
+3. 修复跨日补跑（如次日早盘 9:00 抓昨日收盘）时的盘口污染：
+   - 仅当腾讯实时行情日期 == 复盘日期时，才用腾讯实时盘口覆盖封单资金与涨跌幅；
+   - 跨日补跑时保留同花顺历史收盘封单/换手/流值，并用腾讯日K线公开接口
+     (web.ifzq.gtimg.cn/appstock/app/fqkline/get) 精准补齐昨日连板断板股在该交易日的真实收盘涨跌幅。
+4. 增强央国企识别：
+   - 将“网络连续失败熔断”与“页面未解析出表格”分离，不再因为 3 只股票缺字段而跳过其余全部股票；
+   - 同时兼容 <td> 和 <th> 表格结构，并保留 data/soe_registry.csv 校准底表与增量缓存。
 """
 import os
 import re
@@ -56,9 +66,12 @@ DAILY_JSON = os.path.join(DATA_DIR, "daily_data.json")
 ARCHIVE_INDEX_JSON = os.path.join(ARCHIVE_DIR, "index.json")
 INDEX_HTML_PATH = os.path.join(ROOT_DIR, "index.html")
 
+THS_FULL_FIELDS = "199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004"
+
 SOE_NAME_KEYWORDS = [
     "中国", "中铁", "中交", "中船", "中航", "中核", "中粮", "中煤", "中铝",
-    "中石油", "中石化", "中海油", "电科", "航天", "国投", "国电", "华能", "华电", "大唐", "国家",
+    "中石油", "中石化", "中海油", "电科", "航天", "航发", "兵器", "国投", "国电",
+    "华能", "华电", "大唐", "国家", "保利", "五矿", "国药", "中化", "中建材",
 ]
 SOE_NAME_EXCLUDE = {"中国宝安"}
 
@@ -100,7 +113,7 @@ def _build_headers(url, extra_headers=None):
     elif "10jqka.com.cn" in host:
         headers["Referer"] = "https://data.10jqka.com.cn/datacenterph/limitup/limtupInfo.html"
         headers["Origin"] = "https://data.10jqka.com.cn"
-        headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
+        headers["Accept"] = "application/json, text/html, text/javascript, */*; q=0.01"
     elif "sina.com.cn" in host:
         headers["Referer"] = "https://finance.sina.com.cn/"
         headers["Accept"] = "text/html,application/xhtml+xml,application/json,*/*;q=0.8"
@@ -200,6 +213,21 @@ def _curl_fetch(url, headers, timeout, use_proxy=False):
     return proc.stdout
 
 
+def _decode_bytes(raw, encoding="utf-8"):
+    if encoding == "auto":
+        # 先看 HTML meta charset 或尝试 utf-8，失败则 gbk/gb18030
+        head = raw[:1024].decode("ascii", errors="ignore").lower()
+        if "gbk" in head or "gb2312" in head or "gb18030" in head:
+            return raw.decode("gb18030", errors="ignore")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("gb18030", errors="ignore")
+    if encoding.lower() in ("gbk", "gb2312"):
+        return raw.decode("gb18030", errors="ignore")
+    return raw.decode(encoding, errors="ignore")
+
+
 def smart_http_get(url, encoding="utf-8", timeout=8, extra_headers=None, fast_mode=False, allow_http_fallback=False):
     host = _extract_host(url)
     headers = _build_headers(url, extra_headers)
@@ -228,7 +256,7 @@ def smart_http_get(url, encoding="utf-8", timeout=8, extra_headers=None, fast_mo
             raw = fn(url)
             HOST_CHANNEL_CACHE[host] = ch_name
             USED_CHANNELS.add(ch_name)
-            return raw.decode(encoding, errors="ignore"), ch_name
+            return _decode_bytes(raw, encoding), ch_name
         except Exception as e:
             errors.append(f"{ch_name}: {str(e)[:85]}")
 
@@ -241,7 +269,7 @@ def smart_http_get(url, encoding="utf-8", timeout=8, extra_headers=None, fast_mo
             try:
                 raw = fn(http_url)
                 USED_CHANNELS.add(ch_name)
-                return raw.decode(encoding, errors="ignore"), ch_name
+                return _decode_bytes(raw, encoding), ch_name
             except Exception as e:
                 errors.append(f"{ch_name}: {str(e)[:85]}")
 
@@ -336,20 +364,23 @@ def calc_limit_prices(code, name, prev_close):
 
 
 def parse_boards_from_text(text):
-    if not text:
+    """解析 '首板' / '3连板' / '3天3板' / '5天4板' / '2板' / '4' 等格式"""
+    if text is None or text == "":
         return 1
-    s = str(text)
-    if "首板" in s:
+    s = str(text).strip()
+    if not s or "首板" in s:
         return 1
+    if s.isdigit():
+        return max(1, int(s))
     m = re.search(r"(\d+)\s*连板", s)
     if m:
-        return int(m.group(1))
+        return max(1, int(m.group(1)))
     m2 = re.search(r"(\d+)\s*天\s*(\d+)\s*板", s)
     if m2:
-        return int(m2.group(2))
+        return max(1, int(m2.group(2)))
     m3 = re.search(r"(\d+)\s*板", s)
     if m3:
-        return int(m3.group(1))
+        return max(1, int(m3.group(1)))
     return 1
 
 
@@ -381,9 +412,8 @@ def load_json_file(path, default):
     return default
 
 
-# ================= 3. 腾讯财经公开行情与大盘指数 =================
+# ================= 3. 腾讯财经公开行情、指数与历史日K补齐 =================
 def fetch_market_indices_tencent():
-    """通过腾讯财经获取主要指数及最近交易日日期"""
     sym_map = [
         ("sh000001", "上证指数"),
         ("sz399001", "深证成指"),
@@ -421,6 +451,82 @@ def fetch_market_indices_tencent():
     except Exception as e:
         print(f"  [提示] 腾讯大盘指数获取异常: {e}")
     return indices, latest_date
+
+
+def fetch_indices_hist(indices, target_date_iso):
+    """
+    跨日补跑时用腾讯日K线还原目标交易日的指数收盘价与涨跌幅。
+    （V4.1 原实现跨日直接清空 indices，导致页面顶部指数条空白）
+    """
+    out = []
+    for item in indices or []:
+        sym = item.get("symbol") or ""
+        if not sym:
+            out.append(item)
+            continue
+        row = dict(item)
+        row["price"] = None
+        row["pct_chg"] = None
+        row["amount_yi"] = 0.0
+        try:
+            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,12,qfq"
+            text, _ = smart_http_get(url, encoding="utf-8", timeout=8, fast_mode=True, allow_http_fallback=True)
+            payload = json.loads(text)
+            stock_obj = (payload.get("data") or {}).get(sym) or {}
+            bars = stock_obj.get("qfqday") or stock_obj.get("day") or []
+            for idx, bar in enumerate(bars):
+                if len(bar) >= 3 and str(bar[0])[:10] == target_date_iso and idx >= 1:
+                    close_px = safe_float(bar[2])
+                    prev_px = safe_float(bars[idx - 1][2])
+                    if close_px > 0:
+                        row["price"] = round(close_px, 2)
+                        if prev_px > 0:
+                            row["pct_chg"] = round((close_px - prev_px) / prev_px * 100.0, 2)
+                        row["amount_yi"] = 0.0
+                        break
+        except Exception:
+            pass
+        out.append(row)
+    return out
+
+
+_SECTOR_CACHE = {}
+
+
+def fetch_sector_ths(code):
+    """同花顺 F10 申万行业（稳定可用），返回二级行业名，失败返回空串"""
+    c = str(code or "").strip()[:6]
+    if not c:
+        return ""
+    if c in _SECTOR_CACHE and _SECTOR_CACHE[c]:
+        return _SECTOR_CACHE[c]
+    sector = ""
+    try:
+        url = f"https://basic.10jqka.com.cn/{c}/company.html"
+        text, _ = smart_http_get(url, encoding="gbk", timeout=8, allow_http_fallback=True)
+        m = re.search(r"所属申万行业：</strong>\s*<span>([^<]+)</span>", text)
+        if m:
+            raw = m.group(1).strip()
+            parts = [x.strip() for x in re.split(r"[—\-–]", raw) if x.strip()]
+            sector = parts[-1] if parts else raw
+    except Exception:
+        sector = ""
+    if sector:
+        _SECTOR_CACHE[c] = sector
+    return sector
+
+
+def fill_missing_sectors(rows, bad_values=("其他", "", "待核对")):
+    """为缺失板块的个股补申万行业，返回补全条数"""
+    filled = 0
+    for x in rows:
+        if str(x.get("sector") or "") in bad_values:
+            sec = fetch_sector_ths(x.get("code"))
+            if sec:
+                x["sector"] = sec
+                filled += 1
+            time.sleep(0.03)
+    return filled
 
 
 def fetch_tencent_quotes(codes):
@@ -487,6 +593,28 @@ def fetch_tencent_quotes(codes):
     return result, quote_date
 
 
+def fetch_tencent_hist_pct(code, target_date_iso):
+    """
+    跨日补跑（例如次日早盘跑昨日收盘）时，用腾讯日K线公开接口获取该股在 target_date_iso 当日的真实收盘涨跌幅。
+    """
+    sym = to_tx_symbol(code)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,10,qfq"
+    try:
+        text, _ = smart_http_get(url, encoding="utf-8", timeout=6, fast_mode=True, allow_http_fallback=True)
+        payload = json.loads(text)
+        stock_obj = (payload.get("data") or {}).get(sym) or {}
+        bars = stock_obj.get("qfqday") or stock_obj.get("day") or []
+        for idx, bar in enumerate(bars):
+            if len(bar) >= 3 and str(bar[0])[:10] == target_date_iso and idx >= 1:
+                close_px = safe_float(bar[2])
+                prev_px = safe_float(bars[idx - 1][2])
+                if prev_px > 0 and close_px > 0:
+                    return round((close_px - prev_px) / prev_px * 100.0, 2)
+    except Exception:
+        pass
+    return None
+
+
 # ================= 4. 三级股池获取引擎（全程避开东方财富） =================
 def _extract_xgb_sector_reason(item):
     reason_obj = item.get("surge_reason") or {}
@@ -547,17 +675,23 @@ def load_pools_from_xgb(explicit_date=""):
         m_days = safe_int(x.get("m_days_n_boards_days"))
         m_boards = safe_int(x.get("m_days_n_boards_boards"))
         board_text = f"{m_days}天{m_boards}板" if (m_days > m_boards >= 2) else f"{boards}板"
+        turnover = round(safe_float(x.get("turnover_ratio")) * 100, 2) if safe_float(x.get("turnover_ratio")) <= 1 else round(safe_float(x.get("turnover_ratio")), 2)
+        fcap = safe_float(x.get("non_restricted_capital"), 0.0)
         zt_list.append({
             "code": code,
             "name": str(x.get("stock_chi_name", "")).strip(),
             "boards": boards,
             "board_text": board_text,
+            "limit_up_type": "",
             "first_time": format_any_time(x.get("first_limit_up")),
             "last_time": format_any_time(x.get("last_limit_up")),
             "breaks": safe_int(x.get("break_limit_up_times"), 0),
             "sector": sec,
             "reason": reason_txt,
             "seal_yi": 0.0,
+            "seal_ratio": 0.0,
+            "turnover": turnover,
+            "float_cap_yi": round(fcap / 1e8, 2) if fcap > 1e5 else round(fcap, 2),
             "pct_chg": round(safe_float(x.get("change_percent")) * 100, 2),
         })
 
@@ -568,9 +702,14 @@ def load_pools_from_xgb(explicit_date=""):
             "code": str(x.get("symbol", "")).split(".")[0].strip(),
             "name": str(x.get("stock_chi_name", "")).strip(),
             "sector": sec,
+            "pct_chg": round(safe_float(x.get("change_percent")) * 100, 2),
         })
 
-    dt_list = [{"code": str(x.get("symbol", "")).split(".")[0].strip(), "name": str(x.get("stock_chi_name", "")).strip()} for x in dt_raw]
+    dt_list = [{
+        "code": str(x.get("symbol", "")).split(".")[0].strip(),
+        "name": str(x.get("stock_chi_name", "")).strip(),
+        "pct_chg": round(safe_float(x.get("change_percent")) * 100, 2),
+    } for x in dt_raw]
 
     prev_list = []
     for x in prev_raw:
@@ -606,39 +745,73 @@ def load_pools_from_xgb(explicit_date=""):
     }, ""
 
 
-def _fetch_ths_pool_all(endpoint, date_str):
+def _fetch_ths_pool_all(endpoint, date_str, use_fields=True):
+    """
+    同花顺公开股池分页抓取（V4.1 修复：补全 field 参数 + 修复服务端限页导致提前截断）。
+    """
     all_rows = []
+    seen_codes = set()
     used_ch = ""
-    for page in range(1, 11):
-        url = (
-            f"https://data.10jqka.com.cn/dataapi/limit_up/{endpoint}"
-            f"?page={page}&limit=100&filter=HS,GEM2STAR&date={date_str}"
-        )
+    req_limit = 100
+
+    for page in range(1, 16):
+        qs = f"page={page}&limit={req_limit}&filter=HS,GEM2STAR&date={date_str}"
+        if use_fields:
+            qs += f"&field={THS_FULL_FIELDS}"
+            if endpoint == "limit_up_pool":
+                qs += "&order_field=330324&order_type=0"
+        url = f"https://data.10jqka.com.cn/dataapi/limit_up/{endpoint}?{qs}"
         text, ch = smart_http_get(url, encoding="utf-8", timeout=8)
         used_ch = ch
         if not text.lstrip().startswith("{"):
             raise RuntimeError(f"同花顺返回非JSON: {text[:60]}")
         payload = json.loads(text)
         if payload.get("status_code") != 0:
-            raise RuntimeError(f"同花顺 status_code={payload.get('status_code')}")
+            if use_fields and page == 1:
+                # 若同花顺某子接口拒绝 field，自动降级为无 field 重试
+                return _fetch_ths_pool_all(endpoint, date_str, use_fields=False)
+            raise RuntimeError(f"同花顺 status_code={payload.get('status_code')} msg={payload.get('status_msg', '')}")
+
         data_obj = payload.get("data") or {}
         info = data_obj.get("info") or []
-        all_rows.extend(info)
-        total_pages = safe_int((data_obj.get("page") or {}).get("count"), 0)
-        if len(info) < 100 or (total_pages > 0 and page >= total_pages):
+        if not info:
             break
+
+        new_added = 0
+        for row in info:
+            c = str(row.get("code", "")).strip()[:6]
+            if c and c not in seen_codes:
+                seen_codes.add(c)
+                all_rows.append(row)
+                new_added += 1
+
+        if new_added == 0:
+            break
+
+        page_obj = data_obj.get("page") or {}
+        total_items = safe_int(page_obj.get("total") or data_obj.get("total"), 0)
+        total_pages = safe_int(page_obj.get("count"), 0)
+        server_limit = safe_int(page_obj.get("limit"), 0)
+
+        if total_items > 0 and len(all_rows) >= total_items:
+            break
+        if total_pages > 0 and page >= total_pages:
+            break
+        if total_items == 0 and total_pages == 0 and len(info) < (server_limit or req_limit):
+            break
+
     return all_rows, used_ch
 
 
 def _find_prev_trade_date_ths(curr_date_str):
     dt = datetime.datetime.strptime(curr_date_str, "%Y%m%d")
-    for _ in range(10):
+    for _ in range(12):
         dt -= datetime.timedelta(days=1)
         if dt.weekday() >= 5:
             continue
         cand = dt.strftime("%Y%m%d")
         try:
-            rows, _ = _fetch_ths_pool_all("limit_up_pool", cand)
+            rows, _ = _fetch_ths_pool_all("limit_up_pool", cand, use_fields=True)
             if rows:
                 return cand, rows
         except Exception:
@@ -646,17 +819,38 @@ def _find_prev_trade_date_ths(curr_date_str):
     return "", []
 
 
+def _extract_ths_boards(r):
+    """兼容同花顺 high_days / continue_num / limit_up_days 多种字段"""
+    raw_hd = str(r.get("high_days") or "").strip()
+    if raw_hd:
+        b = parse_boards_from_text(raw_hd)
+        return b, raw_hd
+    cnum = safe_int(r.get("continue_num") or r.get("limit_up_days") or r.get("high_days_value"), 0)
+    if cnum >= 1:
+        return cnum, ("首板" if cnum == 1 else f"{cnum}连板")
+    return 1, "首板"
+
+
+def _extract_ths_sector(r):
+    raw_reason = str(r.get("reason_type") or "").strip()
+    if raw_reason:
+        sec = re.split(r"[+、,/|；;]", raw_reason)[0].strip()
+        if sec:
+            return sec, raw_reason
+    return "其他", ""
+
+
 def load_pools_from_ths(target_date):
     active_date = target_date
-    zt_raw, ch = _fetch_ths_pool_all("limit_up_pool", active_date)
+    zt_raw, ch = _fetch_ths_pool_all("limit_up_pool", active_date, use_fields=True)
     if not zt_raw:
         dt = datetime.datetime.strptime(target_date, "%Y%m%d")
-        for _ in range(5):
+        for _ in range(7):
             dt -= datetime.timedelta(days=1)
             if dt.weekday() >= 5:
                 continue
             cand = dt.strftime("%Y%m%d")
-            zt_raw, ch = _fetch_ths_pool_all("limit_up_pool", cand)
+            zt_raw, ch = _fetch_ths_pool_all("limit_up_pool", cand, use_fields=True)
             if zt_raw:
                 active_date = cand
                 break
@@ -666,87 +860,102 @@ def load_pools_from_ths(target_date):
     zb_raw, dt_raw, prev_raw = [], [], []
     zb_ok, dt_ok = True, True
     try:
-        zb_raw, _ = _fetch_ths_pool_all("open_limit_pool", active_date)
+        zb_raw, _ = _fetch_ths_pool_all("open_limit_pool", active_date, use_fields=True)
     except Exception as sub_err:
         print(f"  [提示] 同花顺炸板池暂未获取: {sub_err}")
         zb_ok = False
     try:
-        dt_raw, _ = _fetch_ths_pool_all("lower_limit_pool", active_date)
+        dt_raw, _ = _fetch_ths_pool_all("lower_limit_pool", active_date, use_fields=True)
     except Exception as sub_err:
         print(f"  [提示] 同花顺跌停池暂未获取: {sub_err}")
         dt_ok = False
+    prev_date = ""
     try:
         prev_date, prev_raw = _find_prev_trade_date_ths(active_date)
     except Exception as sub_err:
         print(f"  [提示] 同花顺昨日涨停池暂未获取: {sub_err}")
-        prev_date = ""
 
     zt_list = []
     for r in zt_raw:
         code = str(r.get("code", "")).strip()[:6]
         if not code:
             continue
-        raw_hd = str(r.get("high_days") or "").strip()
-        boards = parse_boards_from_text(raw_hd)
-        raw_reason = str(r.get("reason_type") or "").strip()
-        sector = raw_reason.split("+")[0].strip() if raw_reason else "其他"
+        boards, board_text = _extract_ths_boards(r)
+        sector, raw_reason = _extract_ths_sector(r)
+        reason_detail = str(r.get("reason_info") or raw_reason or "").strip()
         order_amt = safe_float(r.get("order_amount"), 0.0)
+        seal_yi = round(order_amt / 1e8, 2) if order_amt > 0 else 0.0
+        fcap_yuan = safe_float(r.get("currency_value"), 0.0)
+        fcap_yi = round(fcap_yuan / 1e8, 2) if fcap_yuan > 1e5 else round(fcap_yuan, 2)
+        turnover = round(safe_float(r.get("turnover_rate"), 0.0), 2)
+        # 同花顺 field 接口不返回 amount（成交额），改用 换手率×流通市值 估算
+        amt_yuan = safe_float(r.get("amount"), 0.0)
+        if amt_yuan <= 0 and fcap_yuan > 0 and turnover > 0:
+            amt_yuan = fcap_yuan * turnover / 100.0
+        amt_yi = round(amt_yuan / 1e8, 2) if amt_yuan > 0 else 0.0
+        seal_ratio = round(seal_yi / amt_yi * 100, 1) if (seal_yi > 0 and amt_yi > 0) else 0.0
+        if seal_ratio > 100.0:
+            seal_ratio = 100.0
         zt_list.append({
             "code": code,
             "name": str(r.get("name", "")).strip(),
             "boards": boards,
-            "board_text": raw_hd or f"{boards}板",
+            "board_text": board_text,
+            "limit_up_type": str(r.get("limit_up_type") or "").strip(),
             "first_time": format_any_time(r.get("first_limit_up_time")),
             "last_time": format_any_time(r.get("last_limit_up_time")),
             "breaks": safe_int(r.get("open_num"), 0),
-            "sector": sector or "其他",
-            "reason": raw_reason,
-            "seal_yi": round(order_amt / 1e8, 2) if order_amt > 0 else 0.0,
+            "sector": sector,
+            "reason": reason_detail[:120],
+            "seal_yi": seal_yi,
+            "seal_ratio": seal_ratio,
+            "turnover": turnover,
+            "float_cap_yi": fcap_yi,
             "pct_chg": round(safe_float(r.get("change_rate"), 0.0), 2),
         })
 
-    zb_list = [{
-        "code": str(r.get("code", "")).strip()[:6],
-        "name": str(r.get("name", "")).strip(),
-        "sector": (str(r.get("reason_type") or "").split("+")[0].strip() or "其他"),
-    } for r in zb_raw]
+    zb_list = []
+    for r in zb_raw:
+        code = str(r.get("code", "")).strip()[:6]
+        if not code:
+            continue
+        sec, _ = _extract_ths_sector(r)
+        zb_list.append({
+            "code": code,
+            "name": str(r.get("name", "")).strip(),
+            "sector": sec,
+            "pct_chg": round(safe_float(r.get("change_rate"), 0.0), 2),
+        })
 
-    dt_list = [{"code": str(r.get("code", "")).strip()[:6], "name": str(r.get("name", "")).strip()} for r in dt_raw]
+    dt_list = []
+    for r in dt_raw:
+        code = str(r.get("code", "")).strip()[:6]
+        if not code:
+            continue
+        dt_list.append({
+            "code": code,
+            "name": str(r.get("name", "")).strip(),
+            "pct_chg": round(safe_float(r.get("change_rate"), -10.0), 2),
+        })
 
     prev_list = []
     for r in prev_raw:
         code = str(r.get("code", "")).strip()[:6]
         if not code:
             continue
+        prev_lb, _ = _extract_ths_boards(r)
+        sec, _ = _extract_ths_sector(r)
         prev_list.append({
             "code": code,
             "name": str(r.get("name", "")).strip(),
-            "prev_lb": parse_boards_from_text(r.get("high_days")),
-            "sector": (str(r.get("reason_type") or "").split("+")[0].strip() or "其他"),
-            "pct_chg": 0.0,
+            "prev_lb": prev_lb,
+            "sector": sec,
+            "pct_chg": None,  # 后续按真实 active_date 收盘价精准补齐
         })
 
-    # 备源缺失连板高度/板块时，用腾讯日K线与东财行业接口补全
-    if zt_list and all(x["boards"] <= 1 for x in zt_list):
-        bmap = compute_boards_map(zt_list, active_date)
-        if bmap:
-            for x in zt_list:
-                b = bmap.get(x["code"], 0)
-                if b >= 1:
-                    x["boards"] = b
-                    x["board_text"] = f"{b}板"
-            print(f"  [补算] 腾讯日K线补算连板高度：{sum(1 for x in zt_list if x['boards'] >= 2)} 只 ≥2 板")
-    filled = fill_missing_sectors(zt_list) + fill_missing_sectors(zb_list)
-    if filled:
-        print(f"  [补算] 行业板块补全（同花顺F10/东财）：{filled} 只")
-    if prev_list and prev_date and all(x["prev_lb"] <= 1 for x in prev_list):
-        pmap = compute_boards_map(prev_list, prev_date)
-        for x in prev_list:
-            b = pmap.get(x["code"], 0)
-            if b >= 1:
-                x["prev_lb"] = b
-        print(f"  [补算] 昨日涨停池连板高度补算完成（{prev_date}）")
-    fill_missing_sectors(prev_list)
+    lb_ge2 = sum(1 for x in zt_list if x["boards"] >= 2)
+    prev_ge2 = sum(1 for x in prev_list if x["prev_lb"] >= 2)
+    print(f"  -> 同花顺明细解析: 当日连板(≥2板) {lb_ge2} 只 | 昨日({prev_date or '--'})连板(≥2板) {prev_ge2} 只")
 
     return {
         "source_name": "同花顺涨停池",
@@ -805,18 +1014,22 @@ def load_pools_from_sina_tencent():
                 "name": q["name"],
                 "boards": 1,
                 "board_text": "板数待核",
+                "limit_up_type": "",
                 "first_time": "--:--",
                 "last_time": "--:--",
                 "breaks": 0,
                 "sector": "待核对",
                 "reason": "兜底行情模式，仅确认收盘涨停",
                 "seal_yi": q["seal_yi"],
+                "seal_ratio": q["seal_ratio"],
+                "turnover": q["turnover"],
+                "float_cap_yi": q["float_cap_yi"],
                 "pct_chg": q["pct_chg"],
             })
         elif lu > 0 and q["high"] > 0 and abs(q["high"] - lu) <= 0.005 and q["price"] < lu - 0.005:
-            zb_list.append({"code": code, "name": q["name"], "sector": "待核对"})
+            zb_list.append({"code": code, "name": q["name"], "sector": "待核对", "pct_chg": q["pct_chg"]})
         elif ld > 0 and abs(q["price"] - ld) <= 0.005:
-            dt_list.append({"code": code, "name": q["name"]})
+            dt_list.append({"code": code, "name": q["name"], "pct_chg": q["pct_chg"]})
 
     if not zt_list:
         return None, "兜底行情扫描未识别到涨停股"
@@ -835,353 +1048,6 @@ def load_pools_from_sina_tencent():
     }, ""
 
 
-# ================= 4b. 连板高度补算（腾讯日K线）+ 东方财富股池（含连板/首封/板块/封单） =================
-EM_UT = "7eea3edcaed734bea9cbfc24409ed989"
-_KLINE_CACHE = {}
-_SECTOR_CACHE = {}
-
-
-def _fetch_tx_kline(code, days=45, symbol=""):
-    """腾讯日K线（不复权），返回 [[日期, 开, 收, 高, 低, 量(手)], ...]；失败返回 []"""
-    sym = symbol or to_tx_symbol(code)
-    if sym in _KLINE_CACHE:
-        return _KLINE_CACHE[sym]
-    rows = []
-    try:
-        url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,{days}"
-        text, _ = smart_http_get(url, encoding="utf-8", timeout=8, allow_http_fallback=True)
-        payload = json.loads(text)
-        node = (payload.get("data") or {}).get(sym) or {}
-        rows = node.get("day") or node.get("qfqday") or []
-    except Exception:
-        rows = []
-    _KLINE_CACHE[sym] = rows
-    return rows
-
-
-def count_boards_from_kline(code, name, date_str):
-    """按日K线倒推连板数：自 date_str 起向前连续「收盘价 = 涨停价」的天数"""
-    rows = _fetch_tx_kline(code)
-    target = re.sub(r"\D", "", str(date_str or ""))
-    if not rows or not target:
-        return 0
-    idx = -1
-    for i, r in enumerate(rows):
-        if re.sub(r"\D", "", str(r[0])) == target:
-            idx = i
-            break
-    if idx <= 0:
-        return 0
-    n = 0
-    for i in range(idx, 0, -1):
-        try:
-            prev_close = safe_float(rows[i - 1][2])
-            close = safe_float(rows[i][2])
-        except Exception:
-            break
-        if prev_close <= 0 or close <= 0:
-            break
-        lu, _ = calc_limit_prices(code, name, prev_close)
-        if lu > 0 and abs(close - lu) <= 0.011:
-            n += 1
-        else:
-            break
-    return n
-
-
-def compute_boards_map(rows, date_str):
-    """rows: [{code, name}] -> {code: 连板数}（仅返回能算出的）"""
-    out = {}
-    for r in rows:
-        code = str(r.get("code") or "").strip()[:6]
-        if not code or code in out:
-            continue
-        b = count_boards_from_kline(code, str(r.get("name") or ""), date_str)
-        if b > 0:
-            out[code] = b
-        time.sleep(0.03)
-    return out
-
-
-def fetch_sector_eastmoney(code):
-    """东方财富个股行业板块（f127 行业 / f128 地区），失败返回空串"""
-    c = str(code).strip()[:6]
-    if not c:
-        return ""
-    if c in _SECTOR_CACHE:
-        return _SECTOR_CACHE[c]
-    secid = f"1.{c}" if c.startswith(("6", "9")) else f"0.{c}"
-    sector = ""
-    try:
-        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f127,f128"
-        text, _ = smart_http_get(url, encoding="utf-8", timeout=6)
-        payload = json.loads(text)
-        d = payload.get("data") or {}
-        sector = str(d.get("f127") or d.get("f128") or "").strip()
-    except Exception:
-        sector = ""
-    _SECTOR_CACHE[c] = sector
-    return sector
-
-
-def fetch_sector_ths(code):
-    """同花顺 F10 申万行业（稳定可用），返回二级行业名，失败返回空串"""
-    c = str(code).strip()[:6]
-    if not c:
-        return ""
-    if c in _SECTOR_CACHE and _SECTOR_CACHE[c]:
-        return _SECTOR_CACHE[c]
-    sector = ""
-    try:
-        url = f"https://basic.10jqka.com.cn/{c}/company.html"
-        text, _ = smart_http_get(url, encoding="gbk", timeout=8, allow_http_fallback=True)
-        m = re.search(r"所属申万行业：</strong>\s*<span>([^<]+)</span>", text)
-        if m:
-            raw = m.group(1).strip()
-            parts = [p.strip() for p in re.split(r"[—\-–]", raw) if p.strip()]
-            sector = parts[-1] if parts else raw
-    except Exception:
-        sector = ""
-    if sector:
-        _SECTOR_CACHE[c] = sector
-    return sector
-
-
-def fetch_sector(code):
-    """行业板块：同花顺 F10 优先，东方财富兜底"""
-    s = fetch_sector_ths(code)
-    if s:
-        return s
-    return fetch_sector_eastmoney(code)
-
-
-def fill_missing_sectors(rows, bad_values=("其他", "", "待核对")):
-    """为缺失板块的个股补行业板块，返回补全条数"""
-    filled = 0
-    for x in rows:
-        if str(x.get("sector") or "") in bad_values:
-            s = fetch_sector(x.get("code"))
-            if s:
-                x["sector"] = s
-                filled += 1
-            time.sleep(0.03)
-    return filled
-
-
-def build_historical_quotes(codes, date_str, live_quotes=None):
-    """历史交易日还原：用腾讯日K线取当日收盘价/涨跌幅/换手率/流通市值（封单资金等盘中字段不可得）"""
-    live_quotes = live_quotes or {}
-    target = re.sub(r"\D", "", str(date_str or ""))
-    out = {}
-    if not target:
-        return out
-    for code in codes:
-        c = str(code).strip()[:6]
-        if not c or c in out:
-            continue
-        rows = _fetch_tx_kline(c)
-        idx = -1
-        for i, r in enumerate(rows):
-            if re.sub(r"\D", "", str(r[0])) == target:
-                idx = i
-                break
-        if idx <= 0:
-            continue
-        try:
-            prev_close = safe_float(rows[idx - 1][2])
-            close = safe_float(rows[idx][2])
-            high = safe_float(rows[idx][3])
-            low = safe_float(rows[idx][4])
-            vol_lots = safe_float(rows[idx][5])
-        except Exception:
-            continue
-        if prev_close <= 0 or close <= 0:
-            continue
-        live = live_quotes.get(c) or {}
-        price_live = safe_float(live.get("price"), 0.0)
-        float_cap_live = safe_float(live.get("float_cap_yi"), 0.0)
-        shares = (float_cap_live * 1e8 / price_live) if (price_live > 0 and float_cap_live > 0) else 0.0
-        turnover = round(vol_lots * 100 / shares * 100, 2) if shares > 0 else 0.0
-        float_cap_yi = round(close * shares / 1e8, 2) if shares > 0 else 0.0
-        lu, ld = calc_limit_prices(c, str(live.get("name") or ""), prev_close)
-        out[c] = {
-            "name": str(live.get("name") or ""),
-            "price": close,
-            "prev_close": prev_close,
-            "high": high,
-            "low": low,
-            "pct_chg": round((close / prev_close - 1) * 100, 2),
-            "amount_yi": round(vol_lots * 100 * close / 1e8, 2),
-            "turnover": turnover,
-            "float_cap_yi": float_cap_yi,
-            "limit_up": lu,
-            "limit_down": ld,
-            "seal_yi": 0.0,
-            "seal_ratio": 0.0,
-        }
-        time.sleep(0.03)
-    return out
-
-
-def build_historical_indices(date_str):
-    """历史交易日还原指数收盘价与涨跌幅"""
-    target = re.sub(r"\D", "", str(date_str or ""))
-    out = []
-    if not target:
-        return out
-    for sym, name in [("sh000001", "上证指数"), ("sz399001", "深证成指"),
-                      ("sz399006", "创业板指"), ("bj899050", "北证50")]:
-        rows = _fetch_tx_kline("", symbol=sym)
-        idx = -1
-        for i, r in enumerate(rows):
-            if re.sub(r"\D", "", str(r[0])) == target:
-                idx = i
-                break
-        if idx <= 0:
-            continue
-        try:
-            prev_close = safe_float(rows[idx - 1][2])
-            close = safe_float(rows[idx][2])
-        except Exception:
-            continue
-        if prev_close <= 0 or close <= 0:
-            continue
-        out.append({
-            "symbol": sym,
-            "name": name,
-            "price": round(close, 2),
-            "pct_chg": round((close / prev_close - 1) * 100, 2),
-            "amount_yi": 0.0,
-        })
-    return out
-
-
-def _fetch_em_pool(endpoint, pagesize=200):
-    url = (f"https://push2ex.eastmoney.com/{endpoint}?ut={EM_UT}&dpt=wz.ztzt"
-           f"&Pageindex=0&pagesize={pagesize}&sort=fbt%3Aasc")
-    text, ch = smart_http_get(url, encoding="utf-8", timeout=10)
-    if not text.lstrip().startswith("{"):
-        raise RuntimeError(f"东财返回非JSON: {text[:60]}")
-    payload = json.loads(text)
-    if payload.get("rc") not in (0, None):
-        raise RuntimeError(f"东财 rc={payload.get('rc')}")
-    data = payload.get("data") or {}
-    return (data.get("pool") or []), re.sub(r"\D", "", str(data.get("qdate") or "")), ch
-
-
-def _is_session_closed(date_str):
-    """该交易日是否已收盘（北京时间 15:05 之后），避免把盘中数据当成收盘数据"""
-    d = re.sub(r"\D", "", str(date_str or ""))
-    if not d:
-        return False
-    now = beijing_now()
-    today = now.strftime("%Y%m%d")
-    if d < today:
-        return True
-    if d > today:
-        return False
-    return (now.hour, now.minute) >= (15, 5)
-
-
-def _build_prev_list_from_ths(active_date):
-    """用同花顺历史池取上一交易日涨停名单 + 腾讯K线补算其连板高度"""
-    prev_date, prev_rows = _find_prev_trade_date_ths(active_date)
-    if not prev_rows:
-        return []
-    brief = [{"code": str(r.get("code") or "").strip()[:6], "name": str(r.get("name") or "").strip()} for r in prev_rows]
-    bmap = compute_boards_map(brief, prev_date)
-    prev_list = []
-    for raw, r in zip(prev_rows, brief):
-        if not r["code"]:
-            continue
-        sector = str(raw.get("reason_type") or "").split("+")[0].strip()
-        if not sector:
-            sector = fetch_sector(r["code"]) or "其他"
-        prev_list.append({
-            "code": r["code"],
-            "name": r["name"],
-            "prev_lb": bmap.get(r["code"], 1) or 1,
-            "sector": sector,
-            "pct_chg": 0.0,
-        })
-    return prev_list
-
-
-def load_pools_from_eastmoney(target_date, explicit_date=""):
-    zt_raw, qdate, ch = _fetch_em_pool("getTopicZTPool")
-    if not zt_raw:
-        return None, "东财涨停池为空"
-    if not _is_session_closed(qdate):
-        return None, f"东财股池为 {qdate} 盘中数据（尚未收盘），跳过以免把盘中当收盘"
-    want = re.sub(r"\D", "", explicit_date or "")
-    if want and want != qdate:
-        return None, f"东财股池仅提供最新交易日({qdate})，无法回补 {want}"
-
-    zb_raw, dt_raw = [], []
-    zb_ok, dt_ok = True, True
-    try:
-        zb_raw, _, _ = _fetch_em_pool("getTopicZBPool")
-    except Exception as sub_err:
-        print(f"  [提示] 东财炸板池暂未获取: {sub_err}")
-        zb_ok = False
-    try:
-        dt_raw, _, _ = _fetch_em_pool("getTopicDTPool")
-    except Exception as sub_err:
-        print(f"  [提示] 东财跌停池暂未获取: {sub_err}")
-        dt_ok = False
-
-    zt_list = []
-    for x in zt_raw:
-        code = str(x.get("c") or "").strip()[:6]
-        if not code:
-            continue
-        lbc = safe_int(x.get("lbc"), 1) or 1
-        zttj = x.get("zttj") or {}
-        days = safe_int(zttj.get("days"), 0)
-        ct = safe_int(zttj.get("ct"), 0)
-        board_text = f"{days}天{ct}板" if (days > ct >= 2) else f"{lbc}板"
-        sector = str(x.get("hybk") or "").strip() or "其他"
-        zt_list.append({
-            "code": code,
-            "name": str(x.get("n") or "").strip(),
-            "boards": lbc,
-            "board_text": board_text,
-            "first_time": format_any_time(x.get("fbt")),
-            "last_time": format_any_time(x.get("lbt")),
-            "breaks": safe_int(x.get("zbc"), 0),
-            "sector": sector,
-            "reason": sector,
-            "seal_yi": round(safe_float(x.get("fund"), 0.0) / 1e8, 2),
-            "pct_chg": round(safe_float(x.get("zdp"), 0.0), 2),
-        })
-
-    zb_list = [{
-        "code": str(x.get("c") or "").strip()[:6],
-        "name": str(x.get("n") or "").strip(),
-        "sector": (str(x.get("hybk") or "").strip() or "其他"),
-    } for x in zb_raw if str(x.get("c") or "").strip()]
-
-    dt_list = [{
-        "code": str(x.get("c") or "").strip()[:6],
-        "name": str(x.get("n") or "").strip(),
-    } for x in dt_raw if str(x.get("c") or "").strip()]
-
-    prev_list = _build_prev_list_from_ths(qdate)
-
-    return {
-        "source_name": "东方财富股池",
-        "channel": ch,
-        "partial": False,
-        "zb_ok": zb_ok,
-        "dt_ok": dt_ok,
-        "data_date": qdate,
-        "zt": zt_list,
-        "zb": zb_list,
-        "dt": dt_list,
-        "prev": prev_list,
-    }, ""
-
-
 def fetch_all_pools(target_date, explicit_date=""):
     errors = []
     print("[1/4] 尝试主源：选股宝公开股池...")
@@ -1196,19 +1062,7 @@ def fetch_all_pools(target_date, explicit_date=""):
         errors.append(f"选股宝: {e}")
         print(f"  [跳过] 选股宝失败: {e}")
 
-    print("[2/4] 自动切换备源1：东方财富股池（含连板/首封/板块/封单）...")
-    try:
-        res, err = load_pools_from_eastmoney(target_date=target_date, explicit_date=explicit_date)
-        if res:
-            print(f"  -> 成功（通道: {res['channel']} | 日期: {res['data_date']} | 涨停 {len(res['zt'])} / 炸板 {len(res['zb'])} / 跌停 {len(res['dt'])} / 昨涨停 {len(res['prev'])}）")
-            return res, errors
-        errors.append(f"东财: {err}")
-        print(f"  [跳过] {err}")
-    except Exception as e:
-        errors.append(f"东财: {e}")
-        print(f"  [跳过] 东财失败: {e}")
-
-    print("[3/4] 自动切换备源2：同花顺公开涨停池（历史日期可用，缺连板/首封时用腾讯K线补算）...")
+    print("[2/4] 自动切换备源1：同花顺公开涨停池...")
     try:
         res, err = load_pools_from_ths(target_date=target_date)
         if res:
@@ -1220,7 +1074,7 @@ def fetch_all_pools(target_date, explicit_date=""):
         errors.append(f"同花顺: {e}")
         print(f"  [跳过] 同花顺失败: {e}")
 
-    print("[4/4] 自动切换备源3：新浪行情榜 + 腾讯财经兜底...")
+    print("[3/4] 自动切换备源2：新浪行情榜 + 腾讯财经兜底...")
     try:
         res, err = load_pools_from_sina_tencent()
         if res:
@@ -1235,27 +1089,10 @@ def fetch_all_pools(target_date, explicit_date=""):
     return None, errors
 
 
-# ================= 5. 新浪龙虎榜游资扫描（读取 data/youzi_seats.json） =================
+# ================= 5. 龙虎榜全量游资席位解析（同花顺主源 + 新浪上榜备源） =================
 def _strip_tags(html_frag):
     txt = re.sub(r"<[^>]+>", " ", html_frag)
     return re.sub(r"\s+", " ", txt).strip()
-
-
-def _parse_sina_lhb_detail(html_text):
-    cleaned = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", "", html_text, flags=re.IGNORECASE)
-    buy_chunks, sell_chunks = [], []
-    for m in re.finditer(r"(买入|卖出)金额最大的前\s*5\s*名([\s\S]*?)</table\s*>", cleaned, flags=re.IGNORECASE):
-        if m.group(1) == "买入":
-            buy_chunks.append(_strip_tags(m.group(2)))
-        else:
-            sell_chunks.append(_strip_tags(m.group(2)))
-    if not buy_chunks and not sell_chunks:
-        for m in re.finditer(r"(买入|卖出)营业部([\s\S]{0,1800})", cleaned):
-            if m.group(1) == "买入":
-                buy_chunks.append(_strip_tags(m.group(2)))
-            else:
-                sell_chunks.append(_strip_tags(m.group(2)))
-    return " ".join(buy_chunks), " ".join(sell_chunks)
 
 
 def load_youzi_rules():
@@ -1265,94 +1102,201 @@ def load_youzi_rules():
         return seats
     return [
         {"alias": "安贞门", "role": "neg", "score": -15, "style": "做空扣分预警", "keywords": ["安贞门"]},
-        {"alias": "三哥", "role": "neg", "score": -12, "style": "三板出货扣分预警", "keywords": ["三板哥", "东川路", "联储证券宁波", "华源证券深圳"]},
+        {"alias": "三哥", "role": "neg", "score": -12, "style": "三板出货扣分预警", "keywords": ["三板哥", "东川路", "联储证券宁波", "华源证券深圳", "天风证券江阴", "招商证券深圳建安路", "信达证券温州瓯江路"]},
         {"alias": "彩田路", "role": "pos", "score": 8, "style": "科技主线猛攻", "keywords": ["彩田路"]},
         {"alias": "桑田路", "role": "pos", "score": 8, "style": "老牌一线打板", "keywords": ["桑田路"]},
         {"alias": "野哥", "role": "pos", "score": 6, "style": "短线打板标注", "keywords": ["溧阳路", "野哥"]},
     ]
 
 
-def fetch_lhb_seats_sina(date_str, target_codes, seat_rules):
+def _extract_seats_from_block(block_html, seat_rules):
+    """从单个股票的龙虎榜 HTML 块中隔离解析买入/卖出前5表格并匹配游资规则"""
+    cleaned = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", "", block_html, flags=re.IGNORECASE)
+    buy_rows, sell_rows = [], []
+
+    # 匹配同花顺/新浪通用“买入金额最大的前5名”与“卖出金额最大的前5名”表格
+    for m in re.finditer(r"(买入|卖出)(?:金额最大的)?前\s*5\s*名([\s\S]*?)</table\s*>", cleaned, flags=re.IGNORECASE):
+        side = "买" if m.group(1) == "买入" else "卖"
+        tbl_html = m.group(2)
+        for tr in re.findall(r"<tr[^>]*>([\s\S]*?)</tr>", tbl_html, flags=re.IGNORECASE):
+            tds = [_strip_tags(td) for td in re.findall(r"<td[^>]*>([\s\S]*?)</td>", tr, flags=re.IGNORECASE)]
+            if not tds:
+                continue
+            row_txt = " ".join(tds)
+            if side == "买":
+                buy_rows.append((tds[0], tds, row_txt))
+            else:
+                sell_rows.append((tds[0], tds, row_txt))
+
+    # 备用：按文字边界切分（当 HTML 嵌套非标准时）
+    if not buy_rows and not sell_rows:
+        m_buy = re.search(r"买入金额最大的前\s*5\s*名([\s\S]*?)(?=卖出金额最大的前\s*5\s*名|$)", cleaned)
+        m_sell = re.search(r"卖出金额最大的前\s*5\s*名([\s\S]*)", cleaned)
+        if m_buy:
+            buy_rows.append(("", [], _strip_tags(m_buy.group(1))))
+        if m_sell:
+            sell_rows.append(("", [], _strip_tags(m_sell.group(1))))
+
+    matched = []
+    for side_char, rows in [("买", buy_rows), ("卖", sell_rows)]:
+        for seat_cell, tds, row_txt in rows:
+            search_txt = seat_cell if seat_cell else row_txt
+            if not search_txt:
+                continue
+            # 提取同行的买卖金额（万元）
+            amt_wan = 0.0
+            if len(tds) >= 2:
+                col_idx = 1 if side_char == "买" else (2 if len(tds) >= 3 else 1)
+                amt_wan = safe_float(re.sub(r"[^\d.-]", "", tds[col_idx]), 0.0)
+                if amt_wan <= 0:
+                    for cell in tds[1:4]:
+                        v = safe_float(re.sub(r"[^\d.-]", "", cell), 0.0)
+                        if v > 0:
+                            amt_wan = v
+                            break
+
+            for rule in seat_rules:
+                alias = rule.get("alias", "")
+                role = rule.get("role", "info")
+                base_score = safe_float(rule.get("score", 0))
+                kws = rule.get("keywords") or []
+                if any(kw in search_txt for kw in kws):
+                    if not any(t["name"] == alias and t["side"] == side_char for t in matched):
+                        if role in ("neg", "warn"):
+                            applied = base_score
+                        else:
+                            applied = base_score if side_char == "买" else 0
+                        amt_suffix = f" {int(round(amt_wan))}万" if amt_wan >= 100 else ""
+                        matched.append({
+                            "name": alias,
+                            "side": side_char,
+                            "label": f"{alias}({side_char}{amt_suffix})",
+                            "role": role,
+                            "score": applied,
+                            "amount_wan": round(amt_wan, 1),
+                            "style": rule.get("style", ""),
+                        })
+    return matched
+
+
+def _parse_ths_lhb_report_html(html_text, target_set, seat_rules):
+    """解析同花顺每日龙虎榜全量 HTML，返回 (lhb_map, on_lhb_codes)"""
     lhb_map = {}
+    on_lhb_codes = set()
+
+    # 同花顺全量明细页通常用 stockcont + stockcode="600118" 或 id="ggmx_600118" 分块
+    block_pattern = re.compile(
+        r'(<div[^>]+(?:stockcode|data-code|id)\s*=\s*["\'](?:ggmx_)?(\d{6})["\'][^>]*>)',
+        flags=re.IGNORECASE,
+    )
+    matches = list(block_pattern.finditer(html_text))
+    if not matches:
+        # 兼容备用格式：<div class="stockcont" ...> 内含 /market/lhbyy/code/600118/ 或 (600118)
+        alt_splits = re.split(r'(?=<div[^>]+class=["\'][^"\']*stockcont[^"\']*["\'])', html_text, flags=re.IGNORECASE)
+        for seg in alt_splits:
+            if "stockcont" not in seg[:120].lower():
+                continue
+            mc = re.search(r'(?:stockcode|code|ggmx_)["\'=/_]*(\d{6})', seg[:600], flags=re.IGNORECASE)
+            if not mc:
+                mc = re.search(r'[（(](\d{6})[)）]', seg[:600])
+            if not mc:
+                continue
+            code = mc.group(1)
+            on_lhb_codes.add(code)
+            if code in target_set:
+                tags = _extract_seats_from_block(seg, seat_rules)
+                if tags:
+                    lhb_map[code] = tags
+        return lhb_map, on_lhb_codes
+
+    for idx, m in enumerate(matches):
+        code = m.group(2)
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(html_text)
+        on_lhb_codes.add(code)
+        if code in target_set:
+            seg = html_text[start:end]
+            tags = _extract_seats_from_block(seg, seat_rules)
+            if tags:
+                if code in lhb_map:
+                    for t in tags:
+                        if not any(e["name"] == t["name"] and e["side"] == t["side"] for e in lhb_map[code]):
+                            lhb_map[code].append(t)
+                else:
+                    lhb_map[code] = tags
+
+    return lhb_map, on_lhb_codes
+
+
+def fetch_lhb_seats(date_str, target_codes, seat_rules):
+    """
+    抓取龙虎榜游资席位：
+    1. 主源：同花顺每日全量龙虎榜明细页 (data.10jqka.com.cn/ifmarket/lhbggxq/report/{YYYY-MM-DD}/)
+    2. 备源1：同花顺龙虎榜主页 (data.10jqka.com.cn/market/longhu/)（校验日期一致时使用）
+    3. 备源2：新浪每日龙虎榜列表页（识别上榜股名单）
+    返回: (lhb_map, on_lhb_target_codes, lhb_source_desc)
+    """
     fmt_date = yyyymmdd_to_iso(date_str)
+    target_set = set(target_codes)
+
+    # 1. 同花顺每日全量龙虎榜报告（单次请求拿到当天所有上榜股买卖前五）
+    ths_report_url = f"https://data.10jqka.com.cn/ifmarket/lhbggxq/report/{fmt_date}/"
+    try:
+        html_text, ch = smart_http_get(
+            ths_report_url,
+            encoding="auto",
+            timeout=10,
+            extra_headers={"Referer": "https://data.10jqka.com.cn/market/longhu/"},
+        )
+        if html_text and ("买入" in html_text or "stockcode" in html_text or "ggmx_" in html_text):
+            lhb_map, on_lhb = _parse_ths_lhb_report_html(html_text, target_set, seat_rules)
+            hit_on = sorted(target_set & on_lhb)
+            if on_lhb:
+                print(
+                    f"  -> 同花顺全量龙虎榜成功（通道: {ch} | 全市场 {len(on_lhb)} 只上榜 | "
+                    f"涨停上榜 {len(hit_on)} 只 | 命中关注/预警游资 {len(lhb_map)} 只）"
+                )
+                return lhb_map, set(hit_on), f"同花顺龙虎榜(上榜{len(hit_on)}/命中{len(lhb_map)})"
+        print("  [提示] 同花顺龙虎榜该日明细页暂无数据（可能尚未到 17:00 发布时间）。")
+    except Exception as e:
+        print(f"  [提示] 同花顺龙虎榜全量明细获取异常: {e}")
+
+    # 2. 备源1：同花顺龙虎榜主页（仅当页面日期匹配 fmt_date 时解析）
+    try:
+        main_html, ch = smart_http_get(
+            "https://data.10jqka.com.cn/market/longhu/",
+            encoding="auto",
+            timeout=10,
+            extra_headers={"Referer": "https://data.10jqka.com.cn/"},
+        )
+        if fmt_date in main_html and ("买入金额最大的前5名" in main_html or "stockcont" in main_html):
+            lhb_map, on_lhb = _parse_ths_lhb_report_html(main_html, target_set, seat_rules)
+            hit_on = sorted(target_set & on_lhb)
+            if on_lhb:
+                print(
+                    f"  -> 同花顺龙虎榜主页成功（通道: {ch} | 涨停上榜 {len(hit_on)} 只 | "
+                    f"命中关注/预警游资 {len(lhb_map)} 只）"
+                )
+                return lhb_map, set(hit_on), f"同花顺龙虎榜主页(上榜{len(hit_on)}/命中{len(lhb_map)})"
+    except Exception as e:
+        print(f"  [提示] 同花顺龙虎榜主页获取异常: {e}")
+
+    # 3. 备源2：新浪龙虎榜列表页（至少标出哪些涨停股上了龙虎榜）
     try:
         list_url = f"https://vip.stock.finance.sina.com.cn/q/go.php/vInvestConsult/kind/lhb/index.phtml?tradedate={fmt_date}"
-        list_html, _ = smart_http_get(list_url, encoding="gbk", timeout=10, allow_http_fallback=True)
-        lhb_codes = set(re.findall(r"(?:symbol|stockid)=(?:sh|sz|bj)?(\d{6})", list_html, flags=re.IGNORECASE))
-        # 新浪每日详情列表页的代码出现在 lookup_n.php?q=XXXXXX 与 showDetail('01','XXXXXX',...) 中
-        lhb_codes |= set(re.findall(r"lookup_n\.php\?q=(\d{6})", list_html, flags=re.IGNORECASE))
-        type_pairs = re.findall(r"showDetail\('([^']*)','(\d{6})'", list_html)
-        lhb_codes |= set(code for _, code in type_pairs)
-        type_map = {code: typ for typ, code in type_pairs}
-        if not lhb_codes:
-            print("  [提示] 新浪龙虎榜暂无该日数据（通常 17:00 后公布）")
-            return lhb_map
+        list_html, ch = smart_http_get(list_url, encoding="gbk", timeout=10, allow_http_fallback=True)
+        sina_codes = set(re.findall(r"(?:symbol|stockid)=(?:sh|sz|bj)?(\d{6})", list_html, flags=re.IGNORECASE))
+        hit_on = target_set & sina_codes
+        if hit_on:
+            print(f"  -> 新浪龙虎榜列表识别到 {len(hit_on)} 只涨停股上榜（席位明细暂未获取）。")
+            return {}, hit_on, f"新浪龙虎榜列表(上榜{len(hit_on)}只)"
     except Exception as e:
         print(f"  [提示] 新浪龙虎榜列表暂不可用: {e}")
-        return lhb_map
 
-    hit_codes = [c for c in target_codes if c in lhb_codes]
-    print(f"  -> 涨停股中有 {len(hit_codes)} 只登上新浪龙虎榜，正在解析游资席位...")
-
-    fail_streak = 0
-    for code in hit_codes:
-        if fail_streak >= 4:
-            print("  [提示] 龙虎榜详情连续失败，跳过剩余个股以防卡顿。")
-            break
-        matched_tags = []
-        # 席位明细由列表页 JS 通过 JSONP 接口异步加载，直接取该接口（原 ggtj 页面只有统计无席位）
-        typ = type_map.get(code, "01")
-        url = ("https://vip.stock.finance.sina.com.cn/q/api/jsonp.php/var%20details=/"
-               f"InvestConsultService.getLHBComBSData?symbol={code}&tradedate={fmt_date}&type={typ}")
-        try:
-            raw, _ = smart_http_get(url, encoding="utf-8", timeout=8, fast_mode=True, allow_http_fallback=True)
-            m = re.search(r"var\s+details\s*=\s*\(([\s\S]*?)\)\s*;", raw)
-            if not m:
-                fail_streak += 1
-                continue
-            payload = json.loads(m.group(1))
-            fail_streak = 0
-            blocks = {
-                "买": " ".join(str(x.get("comName") or "") for x in (payload.get("buy") or [])),
-                "卖": " ".join(str(x.get("comName") or "") for x in (payload.get("sell") or [])),
-            }
-            for side_char, block_text in blocks.items():
-                if not block_text:
-                    continue
-                for rule in seat_rules:
-                    alias = rule.get("alias", "")
-                    role = rule.get("role", "info")
-                    base_score = safe_float(rule.get("score", 0))
-                    kws = rule.get("keywords") or []
-                    if any(kw in block_text for kw in kws):
-                        if not any(t["name"] == alias and t["side"] == side_char for t in matched_tags):
-                            if role in ("neg", "warn"):
-                                applied = base_score
-                            elif role == "pos":
-                                applied = base_score if side_char == "买" else 0
-                            else:
-                                applied = base_score if side_char == "买" else 0
-                            matched_tags.append({
-                                "name": alias,
-                                "side": side_char,
-                                "label": f"{alias}({side_char})",
-                                "role": role,
-                                "score": applied,
-                                "style": rule.get("style", ""),
-                            })
-            time.sleep(0.08)
-        except Exception:
-            fail_streak += 1
-            continue
-
-        if matched_tags:
-            lhb_map[code] = matched_tags
-
-    print(f"  -> 游资席位匹配完成，命中关注/预警游资个股 {len(lhb_map)} 只。")
-    return lhb_map
+    return {}, set(), "龙虎榜暂未公布或未获取"
 
 
-# ================= 6. 央国企 5 档识别（校准底表 + 新浪公司简介） =================
+# ================= 6. 央国企 5 档识别（校准底表 + 新浪公司简介增强解析） =================
 def load_soe_registry():
     reg = {}
     if not os.path.exists(SOE_REGISTRY_CSV):
@@ -1372,11 +1316,13 @@ def load_soe_registry():
 def _parse_sina_corp_fields(html_text):
     cleaned = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", "", html_text, flags=re.IGNORECASE)
     fields = {}
-    for m in re.finditer(r"<td[^>]*>([\s\S]*?)</td>\s*<td[^>]*>([\s\S]*?)</td>", cleaned, flags=re.IGNORECASE):
+    # 同时兼容 <td>key</td><td>val</td> 与 <th>key</th><td>val</td>
+    for m in re.finditer(r"<t[dh][^>]*>([\s\S]*?)</t[dh]>\s*<td[^>]*>([\s\S]*?)</td>", cleaned, flags=re.IGNORECASE):
         k = _strip_tags(m.group(1)).replace("：", "").replace(":", "").strip()
         v = _strip_tags(m.group(2)).strip()
-        if any(tag in k for tag in ["公司名称", "组织形式", "办公地址", "注册地址", "实际控制人", "机构类型", "公司简介"]):
-            fields[k] = v
+        if any(tag in k for tag in ["公司名称", "组织形式", "办公地址", "注册地址", "实际控制人", "控股股东", "机构类型", "公司简介"]):
+            if k not in fields or len(v) > len(fields[k]):
+                fields[k] = v
     return fields
 
 
@@ -1386,8 +1332,9 @@ def enrich_soe_tags(records):
     if not isinstance(cache, dict):
         cache = {}
 
-    fail_streak = 0
+    net_fail_streak = 0
     updated_cache = False
+    soe_hit_cnt = 0
 
     for item in records:
         code = item["code"]
@@ -1395,48 +1342,50 @@ def enrich_soe_tags(records):
 
         if code in reg:
             item["soe"] = reg[code]
+            if item["soe"]:
+                soe_hit_cnt += 1
             continue
         if code in cache and cache[code] in ("", "国企", "地方国企", "央企", "非京央企", "京属央企", "北京央企"):
             item["soe"] = cache[code]
+            if item["soe"]:
+                soe_hit_cnt += 1
             continue
 
         tag = ""
         if name not in SOE_NAME_EXCLUDE and any(k in name for k in SOE_NAME_KEYWORDS):
             tag = "央企"
 
-        if fail_streak >= 3:
-            item["soe"] = tag
-            continue
-
-        url = f"https://vip.stock.finance.sina.com.cn/corp/go.php/vCI_CorpInfo/stockid/{code}.phtml"
-        try:
-            html, _ = smart_http_get(url, encoding="gbk", timeout=6, fast_mode=True, allow_http_fallback=True)
-            fields = _parse_sina_corp_fields(html)
-            if fields:
-                fail_streak = 0
-                org_txt = " ".join([
-                    fields.get("组织形式", ""),
-                    fields.get("实际控制人", ""),
-                    fields.get("机构类型", ""),
-                    fields.get("公司简介", "")[:200],
-                ])
-                addr_txt = " ".join([fields.get("办公地址", ""), fields.get("注册地址", "")])
-                if not tag:
-                    if "中央企业" in org_txt or "国务院国资委" in org_txt or "国务院国有资产" in org_txt:
-                        tag = "央企"
-                    elif any(k in org_txt for k in ["国有企业", "国有独资", "国资委", "人民政府", "国有资本"]):
-                        tag = "地方国企"
-                if tag == "央企" and "北京" in addr_txt:
-                    tag = "北京央企"
-                cache[code] = tag
-                updated_cache = True
-            else:
-                fail_streak += 1
-            time.sleep(0.05)
-        except Exception:
-            fail_streak += 1
+        if net_fail_streak < 5:
+            url = f"https://vip.stock.finance.sina.com.cn/corp/go.php/vCI_CorpInfo/stockid/{code}.phtml"
+            try:
+                html, _ = smart_http_get(url, encoding="gbk", timeout=6, fast_mode=True, allow_http_fallback=True)
+                net_fail_streak = 0
+                fields = _parse_sina_corp_fields(html)
+                if fields:
+                    org_txt = " ".join([
+                        fields.get("组织形式", ""),
+                        fields.get("实际控制人", ""),
+                        fields.get("控股股东", ""),
+                        fields.get("机构类型", ""),
+                        fields.get("公司简介", "")[:260],
+                    ])
+                    addr_txt = " ".join([fields.get("办公地址", ""), fields.get("注册地址", "")])
+                    if not tag:
+                        if any(k in org_txt for k in ["中央企业", "中央国有企业", "国务院国资委", "国务院国有资产", "中央汇金", "财政部"]):
+                            tag = "央企"
+                        elif any(k in org_txt for k in ["国有企业", "国有独资", "国有控股", "国资委", "人民政府", "国有资本", "国有资产"]):
+                            tag = "地方国企"
+                    if tag == "央企" and "北京" in addr_txt:
+                        tag = "北京央企"
+                    cache[code] = tag
+                    updated_cache = True
+                time.sleep(0.05)
+            except Exception:
+                net_fail_streak += 1
 
         item["soe"] = tag
+        if tag:
+            soe_hit_cnt += 1
 
     if updated_cache:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -1445,6 +1394,9 @@ def enrich_soe_tags(records):
                 json.dump(cache, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    print(f"  -> 央国企识别完成：命中 {soe_hit_cnt} / {len(records)} 只。")
+    return soe_hit_cnt
 
 
 # ================= 7. 打分引擎与情绪周期 =================
@@ -1455,7 +1407,7 @@ def calc_score(row, overrides=None):
     lb = int(row["boards"])
     s_lb = min(lb * 15, 75)
     total += s_lb
-    details.append(f"连板({lb}板): +{s_lb}")
+    details.append(f"连板({row.get('board_text') or str(lb) + '板'}): +{s_lb}")
 
     ft = row["first_time"]
     if ft == "--:--":
@@ -1564,7 +1516,6 @@ def save_json_outputs(payload):
 
 
 def export_standalone_html(payload):
-    """将当日数据注入 index.html 模板，生成可直接拖进微信在手机打开的单文件 HTML"""
     if not os.path.exists(INDEX_HTML_PATH):
         return ""
     with open(INDEX_HTML_PATH, "r", encoding="utf-8") as f:
@@ -1589,7 +1540,7 @@ def export_standalone_html(payload):
 # ================= 9. 网络诊断模式 (--diag) =================
 def run_diagnostics():
     print("==========================================")
-    print("   龙头打板复盘终端 V4.0 - 网络连通性诊断")
+    print("   龙头打板复盘终端 V4.1 - 网络连通性诊断")
     print("==========================================")
     print(f"Python: {sys.version.split()[0]} | OpenSSL: {ssl.OPENSSL_VERSION}")
     print(f"OP_IGNORE_UNEXPECTED_EOF: {hasattr(ssl, 'OP_IGNORE_UNEXPECTED_EOF')} | curl: {CURL_BIN or '未找到'}")
@@ -1600,9 +1551,10 @@ def run_diagnostics():
     tests = [
         ("腾讯大盘指数", "https://qt.gtimg.cn/q=sh000001,sz399001", "gbk", True),
         ("选股宝涨停池", "https://flash-api.xuangubao.cn/api/pool/detail?pool_name=limit_up", "utf-8", False),
-        ("同花顺涨停池", f"https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool?page=1&limit=10&filter=HS,GEM2STAR&date={date_str}", "utf-8", False),
+        ("同花顺涨停池", f"https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool?page=1&limit=10&field={THS_FULL_FIELDS}&filter=HS,GEM2STAR&date={date_str}", "utf-8", False),
+        ("同花顺龙虎榜", f"https://data.10jqka.com.cn/ifmarket/lhbggxq/report/{fmt_date}/", "auto", False),
+        ("腾讯日K线", "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh600118,day,,,5,qfq", "utf-8", True),
         ("新浪涨幅排行", "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num=5&sort=changepercent&asc=0&node=hs_a", "gbk", True),
-        ("新浪龙虎榜", f"https://vip.stock.finance.sina.com.cn/q/go.php/vInvestConsult/kind/lhb/index.phtml?tradedate={fmt_date}", "gbk", True),
     ]
     lines = [
         f"诊断时间: {beijing_now().strftime('%Y-%m-%d %H:%M:%S CST')}",
@@ -1631,22 +1583,26 @@ def run_diagnostics():
 # ================= 10. 主流程 =================
 def run_pipeline(explicit_date="", force=False, export_html=False):
     target_date = re.sub(r"\D", "", explicit_date or "") or get_default_date()
-    today = beijing_now().strftime("%Y%m%d")
-    if not explicit_date and not _is_session_closed(target_date):
-        # 盘中运行：改为抓取上一个已收盘交易日，避免把盘中数据当成收盘数据发布
-        d = datetime.datetime.strptime(target_date, "%Y%m%d") - datetime.timedelta(days=1)
-        while d.weekday() >= 5:
-            d -= datetime.timedelta(days=1)
-        print(f"  [提示] {target_date} 尚未收盘，改为抓取上一交易日 {d.strftime('%Y%m%d')} 的收盘数据。")
-        target_date = d.strftime("%Y%m%d")
     print("==========================================")
-    print(f"龙头打板盘后复盘引擎 V4.0 启动 | 目标日期: {target_date}")
+    print(f"龙头打板盘后复盘引擎 V4.1 启动 | 目标日期: {target_date}")
     print(f"OpenSSL: {ssl.OPENSSL_VERSION} | curl兜底: {'可用' if CURL_BIN else '不可用'}")
     print("==========================================")
 
+    # 0. 盘中保护：未收盘（北京时间 15:00 前）时，自动改为复盘上一交易日，避免把盘中数据当收盘数据
+    if not explicit_date and not force:
+        now_bj = beijing_now()
+        if now_bj.weekday() < 5 and (now_bj.hour, now_bj.minute) < (15, 0):
+            try:
+                prev_date, prev_rows = _find_prev_trade_date_ths(target_date)
+                if prev_rows:
+                    print(f"  [盘中保护] 当前 {now_bj.strftime('%H:%M')} 尚未收盘，自动改为复盘上一交易日 {prev_date}")
+                    target_date = prev_date
+            except Exception as guard_err:
+                print(f"  [提示] 盘中保护检测失败，按原日期继续: {guard_err}")
+
     # 1. 拉取大盘指数并确认最近交易日
     indices, idx_date = fetch_market_indices_tencent()
-    if not explicit_date and not force and idx_date and idx_date != target_date and target_date == today:
+    if not explicit_date and not force and idx_date and idx_date != target_date:
         print(f"  [提示] 腾讯指数最新交易日为 {idx_date}（今日 {target_date} 可能为节假日休市）。")
         if os.environ.get("GITHUB_ACTIONS") == "true":
             print("  [跳过] GitHub Actions 定时任务检测到非交易日，跳过更新。")
@@ -1656,7 +1612,7 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     # 2. 多源抓取涨停/炸板/跌停/昨日涨停池
     pool_data, pool_errors = fetch_all_pools(target_date, explicit_date=re.sub(r"\D", "", explicit_date or ""))
     if not pool_data:
-        msg = "所有数据源（选股宝、东方财富、同花顺、新浪+腾讯）均未能获取有效涨停数据：\n" + "\n".join("  - " + e for e in pool_errors)
+        msg = "所有数据源（选股宝、同花顺、新浪+腾讯）均未能获取有效涨停数据：\n" + "\n".join("  - " + e for e in pool_errors)
         raise RuntimeError(msg)
 
     zt_list = pool_data["zt"]
@@ -1666,29 +1622,26 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     zt_codes = [x["code"] for x in zt_list]
     prev_codes = [x["code"] for x in prev_list]
 
-    # 3. 腾讯财经批量补齐封单资金、封成比、换手率、流通市值与真实涨跌幅
-    print("[4/4] 正在通过腾讯财经拉取封单资金/换手率，并扫描新浪龙虎榜游资...")
+    # 3. 腾讯财经批量补齐行情（严格校验日期，防止次日早盘盘口污染昨日收盘数据！）
+    print("[4/4] 正在核对腾讯行情、补齐历史涨跌幅并扫描龙虎榜游资...")
     tx_quotes, q_date = fetch_tencent_quotes(zt_codes + prev_codes)
-    active_date = re.sub(r"\D", "", explicit_date or "") or pool_data.get("data_date") or q_date or idx_date or target_date
+    active_date = pool_data.get("data_date") or re.sub(r"\D", "", explicit_date or "") or q_date or idx_date or target_date
     active_date_iso = yyyymmdd_to_iso(active_date)
+    tx_same_day = bool(q_date and q_date == active_date)
+    if not tx_same_day:
+        print(f"  [防污染保护] 腾讯实时行情日期({q_date or '未知'}) != 复盘目标日期({active_date})，保留历史池封单并启用腾讯日K补齐涨跌幅。")
 
-    # 3b. 目标日不是实时行情日（例如补跑历史交易日）时，用腾讯日K线还原当日收盘数据
-    historical_mode = False
-    if active_date and q_date and active_date != q_date:
-        print(f"  [提示] 腾讯实时行情为 {q_date}，与目标交易日 {active_date} 不一致，改用日K线还原当日收盘数据（封单资金/封成比等盘中字段不可得）。")
-        hq = build_historical_quotes(zt_codes + prev_codes, active_date, tx_quotes)
-        if hq:
-            tx_quotes = hq
-            q_date = active_date
-            historical_mode = True
-            h_idx = build_historical_indices(active_date)
-            if h_idx:
-                indices = h_idx
-        else:
-            print("  [警告] 日K线还原失败，仍沿用实时行情（数值可能与目标交易日不符）。")
+    # 3.5 炸板池/跌停池板块补全（同花顺炸板池 reason_type 常为 null）
+    try:
+        filled_zb = fill_missing_sectors(zb_list)
+        if filled_zb:
+            print(f"  [补算] 炸板池板块补全（同花顺F10申万行业）：{filled_zb} 只")
+    except Exception as sec_err:
+        print(f"  [提示] 炸板池板块补全失败: {sec_err}")
 
     # 4. 整理炸板池（按板块）
     broken_by_sector = {}
+    zb_pct_map = {}
     for x in zb_list:
         sec = x.get("sector") or "其他"
         if sec not in broken_by_sector:
@@ -1696,8 +1649,13 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
         broken_by_sector[sec]["count"] += 1
         if x.get("name"):
             broken_by_sector[sec]["names"].append(x["name"])
+        if x.get("pct_chg") is not None:
+            zb_pct_map[x["code"]] = x["pct_chg"]
 
-    # 5. 计算昨日连板晋级率、一进二晋级率、核按钮预警与昨日连板明细
+    zt_pct_map = {x["code"]: x.get("pct_chg") for x in zt_list if x.get("pct_chg") is not None}
+    dt_pct_map = {x["code"]: x.get("pct_chg", -10.0) for x in dt_list}
+
+    # 5. 计算昨日连板晋级率、一进二晋级率、核按钮预警与昨日连板表现
     today_zt_set = set(zt_codes)
     dt_codes = set(x["code"] for x in dt_list)
     prev_lb_total = prev_lb_promoted = 0
@@ -1710,13 +1668,30 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
         name = x["name"]
         prev_lb = x["prev_lb"]
         sector = x.get("sector") or "其他"
-        pct_chg = tx_quotes.get(code, {}).get("pct_chg", x.get("pct_chg", 0.0))
 
         if prev_lb >= 2:
             prev_lb_total += 1
             promoted = code in today_zt_set
             if promoted:
                 prev_lb_promoted += 1
+
+            # 精准确定该股在 active_date 当日的收盘涨跌幅
+            pct_chg = None
+            if tx_same_day and code in tx_quotes:
+                pct_chg = tx_quotes[code]["pct_chg"]
+            elif code in zt_pct_map and zt_pct_map[code]:
+                pct_chg = zt_pct_map[code]
+            elif code in dt_pct_map and dt_pct_map[code]:
+                pct_chg = dt_pct_map[code]
+            elif code in zb_pct_map and zb_pct_map[code]:
+                pct_chg = zb_pct_map[code]
+            elif x.get("pct_chg") is not None:
+                pct_chg = x["pct_chg"]
+            else:
+                pct_chg = fetch_tencent_hist_pct(code, active_date_iso)
+            if pct_chg is None:
+                pct_chg = tx_quotes.get(code, {}).get("pct_chg", 0.0)
+
             if code in dt_codes:
                 status = "核按钮"
                 nuclear_list.append(f"{name}({prev_lb}板)")
@@ -1729,7 +1704,7 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
                 "name": name,
                 "prev_lb": prev_lb,
                 "sector": sector,
-                "pct_chg": pct_chg,
+                "pct_chg": round(safe_float(pct_chg), 2),
                 "promoted": promoted,
                 "status": status,
             })
@@ -1742,9 +1717,9 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     prev_1b_rate = round(prev_1b_promoted / prev_1b_total * 100, 1) if prev_1b_total > 0 else 0.0
     prev_lb_list.sort(key=lambda x: (x["prev_lb"], x["pct_chg"]), reverse=True)
 
-    # 6. 新浪龙虎榜扫描
+    # 6. 龙虎榜游资扫描（同花顺全量主源 + 新浪上榜备源）
     seat_rules = load_youzi_rules()
-    lhb_map = fetch_lhb_seats_sina(active_date, zt_codes, seat_rules)
+    lhb_map, on_lhb_codes, lhb_source_desc = fetch_lhb_seats(active_date, zt_codes, seat_rules)
 
     # 7. 组装涨停股记录 + 央国企识别 + 打分
     overrides = load_json_file(OVERRIDES_JSON, {})
@@ -1754,30 +1729,44 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     for x in zt_list:
         code = x["code"]
         q = tx_quotes.get(code, {})
-        seal_yi = q.get("seal_yi", 0.0)
-        if seal_yi <= 0 and x.get("seal_yi", 0.0) > 0:
-            seal_yi = x["seal_yi"]
+
+        # 当日同天优先取腾讯实时买一封单与成交数据；跨日则优先保留历史股池自带收盘数据
+        if tx_same_day:
+            seal_yi = q.get("seal_yi", 0.0) or x.get("seal_yi", 0.0)
+            seal_ratio = q.get("seal_ratio", 0.0) or x.get("seal_ratio", 0.0)
+            turnover = q.get("turnover", 0.0) or x.get("turnover", 0.0)
+            float_cap_yi = q.get("float_cap_yi", 0.0) or x.get("float_cap_yi", 0.0)
+            pct_chg = q.get("pct_chg", x.get("pct_chg", 0.0))
+        else:
+            seal_yi = x.get("seal_yi", 0.0) or q.get("seal_yi", 0.0)
+            seal_ratio = x.get("seal_ratio", 0.0) or q.get("seal_ratio", 0.0)
+            turnover = x.get("turnover", 0.0) or q.get("turnover", 0.0)
+            float_cap_yi = x.get("float_cap_yi", 0.0) or q.get("float_cap_yi", 0.0)
+            pct_chg = x.get("pct_chg", 0.0) or q.get("pct_chg", 0.0)
+
         records.append({
             "code": code,
             "name": x["name"] or q.get("name", code),
             "boards": x["boards"],
             "board_text": x.get("board_text") or f"{x['boards']}板",
+            "limit_up_type": x.get("limit_up_type") or "",
             "first_time": x["first_time"],
             "last_time": x["last_time"],
             "breaks": x["breaks"],
-            "seal_yi": seal_yi,
-            "seal_ratio": q.get("seal_ratio", 0.0),
-            "turnover": q.get("turnover", 0.0),
-            "float_cap_yi": q.get("float_cap_yi", 0.0),
-            "pct_chg": q.get("pct_chg", x.get("pct_chg", 0.0)),
+            "seal_yi": round(safe_float(seal_yi), 2),
+            "seal_ratio": round(safe_float(seal_ratio), 1),
+            "turnover": round(safe_float(turnover), 2),
+            "float_cap_yi": round(safe_float(float_cap_yi), 2),
+            "pct_chg": round(safe_float(pct_chg), 2),
             "sector": x.get("sector") or "其他",
             "reason": x.get("reason") or "",
             "note": custom_notes.get(code, ""),
             "soe": "",
+            "on_lhb": code in on_lhb_codes,
             "youzi": lhb_map.get(code, []),
         })
 
-    enrich_soe_tags(records)
+    soe_hit_cnt = enrich_soe_tags(records)
 
     for item in records:
         score, details = calc_score(item, overrides=overrides)
@@ -1828,19 +1817,20 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     )
 
     payload = {
-        "version": "V4.0-AUTO",
+        "version": "V4.1-AUTO",
         "initialized": True,
         "trade_date": active_date_iso,
         "generated_at": beijing_now().strftime("%Y-%m-%d %H:%M:%S CST"),
-        "source": f"{pool_data['source_name']} + 腾讯财经 + 新浪龙虎榜",
+        "source": f"{pool_data['source_name']} + 腾讯财经 + {lhb_source_desc}",
+        "lhb_status": lhb_source_desc,
+        "soe_hit_count": soe_hit_cnt,
         "channel": ", ".join(sorted(USED_CHANNELS)) if USED_CHANNELS else pool_data.get("channel", ""),
         "partial": bool(pool_data.get("partial")),
-        "historical": historical_mode,
         "zb_ok": zb_ok,
         "dt_ok": dt_ok,
         "message": "",
         "market": {
-            "indices": indices,
+            "indices": indices if tx_same_day else fetch_indices_hist(indices, active_date_iso),
             "zt_count": total_zt,
             "zb_count": total_zb,
             "dt_count": len(dt_list),
@@ -1868,18 +1858,20 @@ def run_pipeline(explicit_date="", force=False, export_html=False):
     }
 
     save_json_outputs(payload)
-    print(f"\n[完成] 已更新 data/daily_data.json 与历史归档 ({active_date_iso}) | 共 {total_zt} 只涨停股")
+    print(
+        f"\n[完成] 已更新 data/daily_data.json 与归档 ({active_date_iso}) | "
+        f"涨停 {total_zt} 只 / 炸板 {total_zb} 只 / 跌停 {len(dt_list)} 只 / 昨日连板 {prev_lb_total} 只"
+    )
 
     if export_html:
         out_html = export_standalone_html(payload)
         if out_html:
             print(f"[完成] 已生成单文件离线复盘页: {os.path.abspath(out_html)}")
-            print("       可直接拖进微信发到手机打开，或启动「本地预览网页.bat」在电脑浏览器查看！")
     return payload
 
 
 def main():
-    parser = argparse.ArgumentParser(description="龙头打板盘后复盘终端 V4.0 数据引擎")
+    parser = argparse.ArgumentParser(description="龙头打板盘后复盘终端 V4.1 数据引擎")
     parser.add_argument("--date", default="", help="指定交易日 YYYYMMDD 或 YYYY-MM-DD（留空则自动识别最新交易日）")
     parser.add_argument("--force", action="store_true", help="忽略非交易日检查强制运行")
     parser.add_argument("--export-html", action="store_true", help="同时生成自带数据的单文件 HTML 到 output/")
