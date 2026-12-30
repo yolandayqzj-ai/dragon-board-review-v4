@@ -626,6 +626,13 @@ async function loadArchiveDate(val) {
   }
 }
 
+function applyHashTab() {
+  const h = (location.hash || '').replace('#', '');
+  if (['all', 'sector', 'prev', 'radar', 'config'].includes(h) && h !== CURRENT_TAB) {
+    switchTab(h);
+  }
+}
+
 function onDataLoaded() {
   recalcAll();
   loadStarsForDate();
@@ -639,6 +646,7 @@ function onDataLoaded() {
   }
   renderHeaderAndKPI();
   render();
+  applyHashTab();
 }
 
 function renderHeaderAndKPI() {
