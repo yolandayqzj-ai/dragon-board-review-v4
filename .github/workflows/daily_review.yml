@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 3. 运行 V4.0 龙头打板每日复盘引擎（零东财多源容灾）
+      - name: 3. 运行 V4.1 龙头打板每日复盘引擎（零东财多源容灾）
         env:
           INPUT_DATE: ${{ github.event.inputs.trade_date }}
           INPUT_FORCE: ${{ github.event.inputs.force_run }}
